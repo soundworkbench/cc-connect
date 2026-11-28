@@ -258,13 +258,14 @@ func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error 
 	}
 	if req.ItemNumber > 0 {
 		args = append(args, "--item", strconv.Itoa(req.ItemNumber))
+		// Orca CLI only accepts --file together with --to bot:<name> --item <n>.
+		for _, f := range req.Files {
+			if strings.TrimSpace(f) != "" {
+				args = append(args, "--file", f)
+			}
+		}
 	} else if strings.TrimSpace(req.ChatID) != "" {
 		args = append(args, "--chat", strings.TrimSpace(req.ChatID))
-	}
-	for _, f := range req.Files {
-		if strings.TrimSpace(f) != "" {
-			args = append(args, "--file", f)
-		}
 	}
 	args = append(args, "--body-file", "-")
 

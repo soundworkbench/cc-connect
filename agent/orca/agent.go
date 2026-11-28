@@ -381,9 +381,9 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		return errors.New("orca: session closed")
 	}
 
-	prompt, savedFiles := prepareAttachments(s.agent.dataDir, messageID, prompt, images, files)
+	prompt, saved := prepareAttachments(s.agent.dataDir, messageID, prompt, images, files)
 	body := strings.TrimSpace(prompt)
-	if body == "" && len(savedFiles) > 0 {
+	if body == "" && !saved.Empty() {
 		body = "请查看附件。"
 	}
 
@@ -393,18 +393,22 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		Type:    "question",
 		Subject: buildSubject(body, messageID),
 		Body:    body,
-		Files:   savedFiles,
 	}
 
 	// Route cc-connect decision card replies directly to their Orca Item.
+	// Only item-scoped sends may pass --file; ordinary messages embed saved
+	// local paths directly in the message body so the bot reads them on disk.
 	targetChatID := s.CurrentSessionID()
 	if route, ok := s.items.matchDecisionPrompt(body); ok && route.Number > 0 {
 		req.ItemNumber = route.Number
 		req.Type = "handoff"
 		req.Subject = fmt.Sprintf("飞书卡片决策 #%d", route.Number)
+		req.Files = saved.AllPaths()
 		if route.ChatID != "" {
 			targetChatID = route.ChatID
 		}
+	} else if !saved.Empty() {
+		req.Body = saved.appendRefsToBody(req.Body)
 	}
 
 	// Capture baseline BEFORE sending so previous turns are never replayed.

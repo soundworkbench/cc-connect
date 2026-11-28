@@ -327,10 +327,9 @@ func TestNoReplySuppression(t *testing.T) {
 	}
 }
 
-func TestAttachmentsSavedAndForwardedViaFileFlag(t *testing.T) {
+func TestAttachmentsSavedInBodyForNormalAndFileFlagForItem(t *testing.T) {
 	dataDir := t.TempDir()
-	var sendArgs []string
-	var sendBody string
+	var sendCalls []recordedCall
 	var readStep int
 	var mu sync.Mutex
 
@@ -345,8 +344,10 @@ func TestAttachmentsSavedAndForwardedViaFileFlag(t *testing.T) {
 				return mustEnvelope(t, map[string]any{"items": []any{}}), nil
 			case "orchestration send":
 				mu.Lock()
-				sendArgs = append([]string(nil), args...)
-				sendBody = string(stdin)
+				sendCalls = append(sendCalls, recordedCall{
+					args:  append([]string(nil), args...),
+					stdin: string(stdin),
+				})
 				mu.Unlock()
 				return []byte(`{"ok":true,"result":{}}`), nil
 			case "agent read":
@@ -384,6 +385,7 @@ func TestAttachmentsSavedAndForwardedViaFileFlag(t *testing.T) {
 		{FileName: "../spec.pdf", MimeType: "application/pdf", Data: pdfData},
 	}
 
+	// 1. Ordinary message (no --item): MUST NOT pass --file, MUST embed local paths in body.
 	if err := sess.Send("看看这两张图和文档", "om_att_1", images, files); err != nil {
 		t.Fatalf("Send with attachments failed: %v", err)
 	}
@@ -393,34 +395,70 @@ func TestAttachmentsSavedAndForwardedViaFileFlag(t *testing.T) {
 	}
 
 	mu.Lock()
-	gotArgs := append([]string(nil), sendArgs...)
-	gotBody := sendBody
+	normalCall := sendCalls[0]
 	mu.Unlock()
 
-	if gotBody != "看看这两张图和文档" {
-		t.Fatalf("sendBody = %q", gotBody)
+	for _, a := range normalCall.args {
+		if a == "--file" {
+			t.Fatalf("ordinary message must not pass --file flag: %v", normalCall.args)
+		}
 	}
 
-	var fileFlags []string
-	for i := 0; i < len(gotArgs)-1; i++ {
-		if gotArgs[i] == "--file" {
-			fileFlags = append(fileFlags, gotArgs[i+1])
-		}
-	}
-	if len(fileFlags) != 3 {
-		t.Fatalf("expected 3 --file flags, got %d: %v", len(fileFlags), fileFlags)
-	}
 	expectedDir := filepath.Join(dataDir, "orca-attachments", "om_att_1")
-	for _, p := range fileFlags {
-		if filepath.Dir(p) != expectedDir {
-			t.Fatalf("attachment %q escaped expected dir %q", p, expectedDir)
-		}
-		if _, err := os.Stat(p); err != nil {
+	img1 := filepath.Join(expectedDir, "shot.png")
+	img2 := filepath.Join(expectedDir, "image-2.jpg")
+	file1 := filepath.Join(expectedDir, "spec.pdf")
+	for _, p := range []string{img1, img2, file1} {
+		info, err := os.Stat(p)
+		if err != nil {
 			t.Fatalf("saved attachment %q missing: %v", p, err)
 		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("attachment %q perm = %o, want 0600", p, info.Mode().Perm())
+		}
 	}
-	if filepath.Base(fileFlags[0]) != "shot.png" || filepath.Base(fileFlags[1]) != "image-2.jpg" || filepath.Base(fileFlags[2]) != "spec.pdf" {
-		t.Fatalf("unexpected attachment basenames: %v", fileFlags)
+	if !strings.Contains(normalCall.stdin, "看看这两张图和文档") ||
+		!strings.Contains(normalCall.stdin, "[飞书附件，已保存至本机，请直接读取查看]") ||
+		!strings.Contains(normalCall.stdin, "- 图片："+img1) ||
+		!strings.Contains(normalCall.stdin, "- 图片："+img2) ||
+		!strings.Contains(normalCall.stdin, "- 文件："+file1) {
+		t.Fatalf("normal message body missing attachment paths:\n%s", normalCall.stdin)
+	}
+
+	// 2. Decision reply with --item <N> and file attachment: MUST pass --item and --file.
+	itemFiles := []core.FileAttachment{
+		{FileName: "decision-note.txt", MimeType: "text/plain", Data: []byte("approved")},
+	}
+	if err := sess.Send("【决定】[#12] 采用哪个方案？：方案 A", "om_att_item", nil, itemFiles); err != nil {
+		t.Fatalf("Send item decision with attachment failed: %v", err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	_ = sess.(*Session).CancelTurn()
+	_ = collectTurnEvents(t, sess.Events(), 3*time.Second)
+
+	mu.Lock()
+	if len(sendCalls) < 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 orchestration send calls, got %d", len(sendCalls))
+	}
+	itemCall := sendCalls[1]
+	mu.Unlock()
+
+	var itemFlag, fileFlag string
+	for i := 0; i < len(itemCall.args)-1; i++ {
+		if itemCall.args[i] == "--item" {
+			itemFlag = itemCall.args[i+1]
+		}
+		if itemCall.args[i] == "--file" {
+			fileFlag = itemCall.args[i+1]
+		}
+	}
+	expectedItemFile := filepath.Join(dataDir, "orca-attachments", "om_att_item", "decision-note.txt")
+	if itemFlag != "12" || fileFlag != expectedItemFile {
+		t.Fatalf("expected --item 12 --file %q, got args=%v", expectedItemFile, itemCall.args)
+	}
+	if strings.Contains(itemCall.stdin, "[飞书附件，已保存至本机，请直接读取查看]") {
+		t.Fatalf("item send with --file should not duplicate body attachment block: %s", itemCall.stdin)
 	}
 }
 

@@ -20,13 +20,54 @@ const (
 	maxFileCount       = 10       // Orca per-message non-image file cap
 )
 
+type savedAttachments struct {
+	ImagePaths []string
+	FilePaths  []string
+}
+
+func (a savedAttachments) AllPaths() []string {
+	if len(a.ImagePaths) == 0 && len(a.FilePaths) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a.ImagePaths)+len(a.FilePaths))
+	out = append(out, a.ImagePaths...)
+	out = append(out, a.FilePaths...)
+	return out
+}
+
+func (a savedAttachments) Empty() bool {
+	return len(a.ImagePaths) == 0 && len(a.FilePaths) == 0
+}
+
+// appendRefsToBody formats local attachment paths into the message body for
+// normal (non-item) Orca bot messages, since `orca orchestration send --file`
+// is only accepted together with `--item <n>`.
+func (a savedAttachments) appendRefsToBody(body string) string {
+	if a.Empty() {
+		return body
+	}
+	var lines []string
+	lines = append(lines, "[飞书附件，已保存至本机，请直接读取查看]")
+	for _, p := range a.ImagePaths {
+		lines = append(lines, "- 图片："+p)
+	}
+	for _, p := range a.FilePaths {
+		lines = append(lines, "- 文件："+p)
+	}
+	block := strings.Join(lines, "\n")
+	if strings.TrimSpace(body) == "" {
+		return block
+	}
+	return body + "\n\n" + block
+}
+
 // prepareAttachments persists incoming Feishu images and files to
-// <dataDir>/orca-attachments/<msgDir>/ so they can be passed via
-// `orca orchestration send --file <path>`. Any attachment that exceeds Orca
-// limits or fails to write is noted in the returned prompt so the bot knows.
-func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAttachment, files []core.FileAttachment) (string, []string) {
+// <dataDir>/orca-attachments/<msgDir>/ (mode 0700/0600, readable by the same
+// host user running Orca). Any attachment that exceeds Orca limits or fails
+// to write is noted in the returned prompt so the bot knows.
+func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAttachment, files []core.FileAttachment) (string, savedAttachments) {
 	if len(images) == 0 && len(files) == 0 {
-		return prompt, nil
+		return prompt, savedAttachments{}
 	}
 	if strings.TrimSpace(dataDir) == "" {
 		dataDir = ".cc-connect"
@@ -42,19 +83,18 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
 	dir := filepath.Join(absDataDir, "orca-attachments", scope)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		slog.Warn("orca: create attachments dir failed", "dir", dir, "error", err)
-		return appendAttachmentNotes(prompt, []string{"附件目录创建失败，附件未能传入"}), nil
+		return appendAttachmentNotes(prompt, []string{"附件目录创建失败，附件未能传入"}), savedAttachments{}
 	}
 
-	var paths []string
+	var saved savedAttachments
 	var notes []string
 
-	savedImages := 0
 	for i, img := range images {
 		if len(img.Data) == 0 {
 			continue
 		}
 		name := buildImageFileName(img, i)
-		if savedImages >= maxImageCount {
+		if len(saved.ImagePaths) >= maxImageCount {
 			notes = append(notes, fmt.Sprintf("图片 %s 超过单次数量上限（%d 张），未传入", name, maxImageCount))
 			continue
 		}
@@ -68,11 +108,9 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
 			notes = append(notes, fmt.Sprintf("图片 %s 保存失败，未传入", name))
 			continue
 		}
-		savedImages++
-		paths = append(paths, p)
+		saved.ImagePaths = append(saved.ImagePaths, p)
 	}
 
-	savedFiles := 0
 	for i, f := range files {
 		if len(f.Data) == 0 {
 			continue
@@ -81,7 +119,7 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
 		if name == "" {
 			name = fmt.Sprintf("file-%d", i+1)
 		}
-		if savedFiles >= maxFileCount {
+		if len(saved.FilePaths) >= maxFileCount {
 			notes = append(notes, fmt.Sprintf("文件 %s 超过单次数量上限（%d 个），未传入", name, maxFileCount))
 			continue
 		}
@@ -95,11 +133,10 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
 			notes = append(notes, fmt.Sprintf("文件 %s 保存失败，未传入", name))
 			continue
 		}
-		savedFiles++
-		paths = append(paths, p)
+		saved.FilePaths = append(saved.FilePaths, p)
 	}
 
-	return appendAttachmentNotes(prompt, notes), paths
+	return appendAttachmentNotes(prompt, notes), saved
 }
 
 func appendAttachmentNotes(prompt string, notes []string) string {
