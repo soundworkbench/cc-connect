@@ -64,6 +64,20 @@ p2p_thread_isolation = true     # optional: one session per thread in direct cha
 
 队列合并默认开启，在顶层的 `[queue_batch]` 段设置。全部配置项和默认值见 [soundworkbench/README.md](soundworkbench/README.md#配置项参考)，带注释的示例见 `config.example.toml`。
 
+### Orca Bot 适配器与容器化附件目录
+
+当 `[projects.agent] type = "orca"` 且 Orca 运行在容器内时，宿主机桥接进程默认把飞书图片/文件落盘到 `<data_dir>/orca-attachments/<msg_id>/`，容器内的机器人默认无法直接访问该宿主机路径。请按以下两种方式之一配置（详见 [docs/orca.md](docs/orca.md)）：
+
+1. **同路径挂载**：将附件目录挂载到容器内相同路径，可选配置 `attachments_dir` 指定共享目录。
+2. **不同路径挂载 + 路径映射**：配置 `attachments_dir`（宿主机落盘目录）与 `attachments_path_map`（宿主机前缀到容器可见前缀的映射，支持 `"host=bot"` 字符串、数组或 TOML 表），桥接会在发往 Orca 的消息中自动改写为容器内路径。
+
+```toml
+[projects.agent.options]
+bot_id = "<ORCA_BOT_ID>"
+attachments_dir = "/srv/shared/orca-attachments"
+attachments_path_map = "/srv/shared/orca-attachments=/workspace/orca-attachments"
+```
+
 ## 分支
 
 - `local`：上游发布标签 `v1.5.0` 加本分叉的提交。从这个分支构建。

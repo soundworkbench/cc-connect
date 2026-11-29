@@ -26,18 +26,20 @@ const (
 // Agent adapts an Orca Bot (accessed via the official `orca` CLI) to
 // cc-connect's unified core.Agent interface.
 type Agent struct {
-	botID          string
-	orcaBin        string
-	orcaHome       string
-	senderID       string
-	dataDir        string
-	pollInterval   time.Duration
-	turnTimeout    time.Duration
-	workPollEvery  time.Duration
-	itemPollEvery  time.Duration
-	readLimit      int
-	syncNeedsYou   bool
-	runnerOverride cliRunner // nil in production; set in tests
+	botID              string
+	orcaBin            string
+	orcaHome           string
+	senderID           string
+	dataDir            string
+	attachmentsDir     string
+	attachmentsPathMap []pathMapping
+	pollInterval       time.Duration
+	turnTimeout        time.Duration
+	workPollEvery      time.Duration
+	itemPollEvery      time.Duration
+	readLimit          int
+	syncNeedsYou       bool
+	runnerOverride     cliRunner // nil in production; set in tests
 
 	mu       sync.Mutex
 	sessions map[*Session]struct{}
@@ -100,6 +102,12 @@ func New(opts map[string]any) (core.Agent, error) {
 	if dataDir == "" {
 		dataDir = ".cc-connect"
 	}
+	customAttachmentsDir := getStr("attachments_dir")
+	attachmentsDir := resolveAttachmentsRoot(dataDir, customAttachmentsDir)
+	attachmentsPathMap, err := parseAttachmentsPathMap(opts["attachments_path_map"])
+	if err != nil {
+		return nil, err
+	}
 
 	pollMs := getInt("poll_interval_ms", defaultPollIntervalMs)
 	if pollMs <= 0 {
@@ -122,19 +130,40 @@ func New(opts map[string]any) (core.Agent, error) {
 		readLimit = defaultReadLimit
 	}
 
+	if check := inspectAttachmentVisibility(orcaBin, attachmentsDir, customAttachmentsDir != "", attachmentsPathMap); check.Message != "" {
+		attrs := []any{
+			"bot", botID,
+			"orca_bin", orcaBin,
+			"attachments_dir", attachmentsDir,
+		}
+		if check.Reason != "" {
+			attrs = append(attrs, "reason", check.Reason)
+		}
+		if len(attachmentsPathMap) > 0 {
+			attrs = append(attrs, "attachments_path_map", formatPathMappings(attachmentsPathMap))
+		}
+		if check.Level >= slog.LevelWarn {
+			slog.Warn(check.Message, attrs...)
+		} else {
+			slog.Info(check.Message, attrs...)
+		}
+	}
+
 	return &Agent{
-		botID:         botID,
-		orcaBin:       orcaBin,
-		orcaHome:      orcaHome,
-		senderID:      senderID,
-		dataDir:       dataDir,
-		pollInterval:  time.Duration(pollMs) * time.Millisecond,
-		turnTimeout:   time.Duration(turnTimeoutSec) * time.Second,
-		workPollEvery: time.Duration(workPollMs) * time.Millisecond,
-		itemPollEvery: time.Duration(itemPollMs) * time.Millisecond,
-		readLimit:     readLimit,
-		syncNeedsYou:  getBool("sync_needs_you", true),
-		sessions:      make(map[*Session]struct{}),
+		botID:              botID,
+		orcaBin:            orcaBin,
+		orcaHome:           orcaHome,
+		senderID:           senderID,
+		dataDir:            dataDir,
+		attachmentsDir:     attachmentsDir,
+		attachmentsPathMap: attachmentsPathMap,
+		pollInterval:       time.Duration(pollMs) * time.Millisecond,
+		turnTimeout:        time.Duration(turnTimeoutSec) * time.Second,
+		workPollEvery:      time.Duration(workPollMs) * time.Millisecond,
+		itemPollEvery:      time.Duration(itemPollMs) * time.Millisecond,
+		readLimit:          readLimit,
+		syncNeedsYou:       getBool("sync_needs_you", true),
+		sessions:           make(map[*Session]struct{}),
 	}, nil
 }
 
@@ -381,7 +410,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		return errors.New("orca: session closed")
 	}
 
-	prompt, saved := prepareAttachments(s.agent.dataDir, messageID, prompt, images, files)
+	prompt, saved := prepareAttachments(s.agent.attachmentsDir, messageID, prompt, images, files, s.agent.attachmentsPathMap)
 	body := strings.TrimSpace(prompt)
 	if body == "" && !saved.Empty() {
 		body = "请查看附件。"
