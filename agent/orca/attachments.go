@@ -258,6 +258,19 @@ func inspectAttachmentVisibility(orcaBin, attachmentsRoot string, customDir bool
 	}
 }
 
+var containerRemoteCommands = map[string]struct{}{
+	"docker":         {},
+	"docker-compose": {},
+	"podman":         {},
+	"nerdctl":        {},
+	"kubectl":        {},
+	"nsenter":        {},
+	"ssh":            {},
+	"lima":           {},
+	"limactl":        {},
+	"colima":         {},
+}
+
 func detectNonNativeOrcaBin(orcaBin string) (bool, string) {
 	bin := strings.TrimSpace(orcaBin)
 	if bin == "" {
@@ -289,13 +302,73 @@ func detectNonNativeOrcaBin(orcaBin string) (bool, string) {
 	if !bytes.HasPrefix(head, []byte("#!")) {
 		return false, ""
 	}
-	lowerScript := strings.ToLower(string(head))
-	for _, tok := range []string{"docker ", "docker\t", "docker-compose", "podman ", "nerdctl ", "kubectl ", "nsenter ", "ssh "} {
-		if strings.Contains(lowerScript, tok) {
-			return true, "container_wrapper_script"
+	if scriptHasContainerOrRemoteExec(string(head)) {
+		return true, "container_wrapper_script"
+	}
+	return false, ""
+}
+
+func scriptHasContainerOrRemoteExec(script string) bool {
+	lines := strings.Split(script, "\n")
+	for i, rawLine := range lines {
+		if i == 0 && strings.HasPrefix(rawLine, "#!") {
+			continue
+		}
+		line := strings.TrimSpace(stripShellComment(rawLine))
+		if line == "" {
+			continue
+		}
+		fields := strings.FieldsFunc(line, func(r rune) bool {
+			switch r {
+			case ' ', '\t', '\r', ';', '|', '&', '(', ')', '`':
+				return true
+			default:
+				return false
+			}
+		})
+		for _, field := range fields {
+			tok := strings.Trim(field, `"'`)
+			if tok == "" || strings.Contains(tok, "=") {
+				continue
+			}
+			cmd := strings.ToLower(path.Base(strings.ReplaceAll(tok, "\\", "/")))
+			if _, ok := containerRemoteCommands[cmd]; ok {
+				return true
+			}
 		}
 	}
-	return true, "wrapper_script"
+	return false
+}
+
+func stripShellComment(line string) string {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if c == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if c == '#' && !inSingle && !inDouble {
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return line[:i]
+			}
+		}
+	}
+	return line
 }
 
 type savedAttachments struct {

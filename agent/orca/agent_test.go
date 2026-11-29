@@ -1457,13 +1457,13 @@ func TestAttachmentVisibilityStartupCheck(t *testing.T) {
 			wantLevel: slog.LevelWarn,
 		},
 		{
-			name:      "generic_wrapper_unmapped_warns",
+			name:      "generic_local_wrapper_ok",
 			orcaBin:   genericWrapper,
 			attRoot:   attDir,
 			customDir: false,
 			pathMap:   nil,
-			wantCode:  "container_unmapped",
-			wantLevel: slog.LevelWarn,
+			wantCode:  "ok",
+			wantLevel: slog.LevelDebug,
 		},
 		{
 			name:      "binary_name_docker_hint_warns",
