@@ -218,11 +218,14 @@ func TestMultiStepToolProgressAndFinalReply(t *testing.T) {
 
 	events := collectTurnEvents(t, sess.Events(), 3*time.Second)
 
-	// Verify exact sequence: text -> read_file -> text -> execute -> search_web -> invoke_subagent -> final text -> result
+	// Verify exact sequence:
+	// mid-turn text -> EventProgress (never EventText!) -> read_file ->
+	// mid-turn text -> EventProgress -> execute -> search_web -> invoke_subagent ->
+	// final EventText -> EventResult
 	wantTypes := []core.EventType{
-		core.EventText,
+		core.EventProgress,
 		core.EventToolUse,
-		core.EventText,
+		core.EventProgress,
 		core.EventToolUse,
 		core.EventToolUse,
 		core.EventToolUse,
@@ -236,6 +239,15 @@ func TestMultiStepToolProgressAndFinalReply(t *testing.T) {
 		if events[i].Type != wt {
 			t.Fatalf("event[%d].Type = %q, want %q (%+v)", i, events[i].Type, wt, events[i])
 		}
+	}
+	if events[0].Content != "我先读取构建配置。" || events[0].ProgressID == "" {
+		t.Fatalf("event[0] progress mismatch: %+v", events[0])
+	}
+	if events[2].Content != "接下来跑一次构建检查。" || events[2].ProgressID == "" {
+		t.Fatalf("event[2] progress mismatch: %+v", events[2])
+	}
+	if events[6].Content != "构建检查全部通过：\n1. 编译无报错\n2. 单测全部绿灯" {
+		t.Fatalf("final EventText mismatch: %+v", events[6])
 	}
 
 	// Verify tool Chinese labels and metadata
@@ -552,7 +564,7 @@ func TestBaselinePreventsHistoryReplayAndHandlesSlidingWindow(t *testing.T) {
 		t.Fatalf("expected empty initial chatID, got %q", sess.CurrentSessionID())
 	}
 
-	// Turn 1: discovers Home Chat after Send and streams delta properly.
+	// Turn 1: discovers Home Chat after Send and emits only the settled final reply (no partial mid-turn EventText).
 	if err := sess.Send("hello", "m1", nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -560,8 +572,9 @@ func TestBaselinePreventsHistoryReplayAndHandlesSlidingWindow(t *testing.T) {
 	if sess.CurrentSessionID() != "home-new" {
 		t.Fatalf("CurrentSessionID after send = %q, want home-new", sess.CurrentSessionID())
 	}
-	if len(ev1) != 3 || ev1[0].Content != "正在" || ev1[1].Content != "处理，已完成。" || ev1[2].Content != "正在处理，已完成。" {
-		t.Fatalf("turn 1 delta/result mismatch: %+v", ev1)
+	if len(ev1) != 2 || ev1[0].Type != core.EventText || ev1[0].Content != "正在处理，已完成。" ||
+		ev1[1].Type != core.EventResult || !ev1[1].Done || ev1[1].Content != "正在处理，已完成。" {
+		t.Fatalf("turn 1 settled reply mismatch: %+v", ev1)
 	}
 
 	// Turn 2: sliding window stays len=3; old assistant reply must NOT replay.
@@ -1511,4 +1524,430 @@ func TestAttachmentVisibilityStartupCheck(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAntigravitySilentToolsAndPureTextTurn(t *testing.T) {
+	var readStep int
+	var mu sync.Mutex
+	runner := &mockRunner{
+		handler: func(args []string, _ []byte) ([]byte, error) {
+			switch strings.Join(args[:min(2, len(args))], " ") {
+			case "bot chats":
+				return mustEnvelope(t, map[string]any{
+					"chats": []map[string]any{{"id": "home-ag", "home": true}},
+				}), nil
+			case "bot work", "bot item":
+				return mustEnvelope(t, map[string]any{"items": []any{}}), nil
+			case "orchestration send":
+				return []byte(`{"ok":true,"result":{}}`), nil
+			case "agent read":
+				mu.Lock()
+				readStep++
+				step := readStep
+				mu.Unlock()
+				switch step {
+				case 1: // Turn 1 baseline
+					return mustEnvelope(t, map[string]any{"state": "done", "entries": []any{}}), nil
+				case 2: // Turn 1: silent tools + mid-turn NO_REPLY + another tool
+					return mustEnvelope(t, map[string]any{
+						"state": "working",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "审批一下"},
+							{"kind": "tool", "name": "execute", "state": "completed"},
+							{"kind": "message", "role": "assistant", "text": "NO_REPLY"},
+							{"kind": "tool", "name": "read_file", "state": "completed"},
+						},
+					}), nil
+				case 3, 4: // Turn 1 done
+					return mustEnvelope(t, map[string]any{
+						"state": "done",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "审批一下"},
+							{"kind": "tool", "name": "execute", "state": "completed"},
+							{"kind": "message", "role": "assistant", "text": "NO_REPLY"},
+							{"kind": "tool", "name": "read_file", "state": "completed"},
+							{"kind": "message", "role": "assistant", "text": "已全部审批通过。"},
+						},
+					}), nil
+				case 5: // Turn 2 baseline (pure text turn)
+					return mustEnvelope(t, map[string]any{
+						"state": "done",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "assistant", "text": "已全部审批通过。"},
+						},
+					}), nil
+				default: // Turn 2 pure text reply (no tools)
+					return mustEnvelope(t, map[string]any{
+						"state": "done",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "assistant", "text": "已全部审批通过。"},
+							{"kind": "message", "role": "user", "text": "收到"},
+							{"kind": "message", "role": "assistant", "text": "好的，随时叫我。"},
+						},
+					}), nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected: %v", args)
+		},
+	}
+
+	ag := newTestAgent(t, runner, map[string]any{"sync_needs_you": false})
+	sess, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: Antigravity silent-tool turn; mid-turn NO_REPLY must NOT produce EventProgress.
+	if err := sess.Send("审批一下", "om_ag1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ev1 := collectTurnEvents(t, sess.Events(), 3*time.Second)
+	want1 := []core.EventType{core.EventToolUse, core.EventToolUse, core.EventText, core.EventResult}
+	if len(ev1) != len(want1) {
+		t.Fatalf("turn 1 events = %d, want %d: %+v", len(ev1), len(want1), ev1)
+	}
+	for i, wt := range want1 {
+		if ev1[i].Type != wt {
+			t.Fatalf("turn 1 event[%d] = %q, want %q", i, ev1[i].Type, wt)
+		}
+	}
+	if ev1[2].Content != "已全部审批通过。" || ev1[3].Content != "已全部审批通过。" {
+		t.Fatalf("turn 1 final mismatch: %+v", ev1)
+	}
+
+	// Turn 2: Pure-text turn (no tools, no EventProgress).
+	if err := sess.Send("收到", "om_ag2", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ev2 := collectTurnEvents(t, sess.Events(), 3*time.Second)
+	if len(ev2) != 2 || ev2[0].Type != core.EventText || ev2[0].Content != "好的，随时叫我。" ||
+		ev2[1].Type != core.EventResult || !ev2[1].Done || ev2[1].Content != "好的，随时叫我。" {
+		t.Fatalf("turn 2 pure-text mismatch: %+v", ev2)
+	}
+}
+
+func TestMidTurnMultilineProgressClippedAndIsolatedFromFinal(t *testing.T) {
+	var readStep int
+	var mu sync.Mutex
+	longMidTurn := "Codex 和 Antigravity 都已经加进每天的自动升级，第一次真正的 Antigravity 升级正在后台跑。\n\n| 组件 | 版本 |\n|---|---|\n| Codex | 0.172.0 |\n" + strings.Repeat("详细日志", 120)
+
+	runner := &mockRunner{
+		handler: func(args []string, _ []byte) ([]byte, error) {
+			switch strings.Join(args[:min(2, len(args))], " ") {
+			case "bot chats":
+				return mustEnvelope(t, map[string]any{
+					"chats": []map[string]any{{"id": "home-ml", "home": true}},
+				}), nil
+			case "bot work", "bot item":
+				return mustEnvelope(t, map[string]any{"items": []any{}}), nil
+			case "orchestration send":
+				return []byte(`{"ok":true,"result":{}}`), nil
+			case "agent read":
+				mu.Lock()
+				readStep++
+				step := readStep
+				mu.Unlock()
+				switch step {
+				case 1:
+					return mustEnvelope(t, map[string]any{"state": "done", "entries": []any{}}), nil
+				case 2:
+					return mustEnvelope(t, map[string]any{
+						"state": "working",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "自动升级"},
+							{"kind": "message", "role": "assistant", "text": longMidTurn},
+							{"kind": "tool", "name": "Bash", "state": "completed"},
+						},
+					}), nil
+				default:
+					return mustEnvelope(t, map[string]any{
+						"state": "done",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "自动升级"},
+							{"kind": "message", "role": "assistant", "text": longMidTurn},
+							{"kind": "tool", "name": "Bash", "state": "completed"},
+							{"kind": "message", "role": "assistant", "text": "升级全部完成。"},
+						},
+					}), nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected: %v", args)
+		},
+	}
+
+	ag := newTestAgent(t, runner, map[string]any{"sync_needs_you": false})
+	sess, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Send("自动升级", "om_ml1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	events := collectTurnEvents(t, sess.Events(), 3*time.Second)
+	want := []core.EventType{core.EventProgress, core.EventToolUse, core.EventText, core.EventResult}
+	if len(events) != len(want) {
+		t.Fatalf("got %d events, want %d: %+v", len(events), len(want), events)
+	}
+	for i, wt := range want {
+		if events[i].Type != wt {
+			t.Fatalf("event[%d] = %q, want %q", i, events[i].Type, wt)
+		}
+	}
+	if strings.Contains(events[0].Content, "\n") || strings.Contains(events[0].Content, "|---|") {
+		t.Fatalf("EventProgress must be single-line without markdown table: %q", events[0].Content)
+	}
+	if len([]rune(events[0].Content)) > maxProgressSummaryRunes+1 {
+		t.Fatalf("EventProgress too long (%d runes): %q", len([]rune(events[0].Content)), events[0].Content)
+	}
+	if events[3].Content != "升级全部完成。" {
+		t.Fatalf("final EventResult = %q, want only final reply", events[3].Content)
+	}
+}
+
+func TestSteerDuringActiveTurnAndWhenIdle(t *testing.T) {
+	dataDir := t.TempDir()
+	var mu sync.Mutex
+	var readStep int
+	var steeredDelivered bool
+	var sendCalls []recordedCall
+	workingSeen := make(chan struct{}, 1)
+
+	runner := &mockRunner{
+		handler: func(args []string, stdin []byte) ([]byte, error) {
+			switch strings.Join(args[:min(2, len(args))], " ") {
+			case "bot chats":
+				return mustEnvelope(t, map[string]any{
+					"chats": []map[string]any{{"id": "home-steer", "home": true}},
+				}), nil
+			case "bot work", "bot item":
+				return mustEnvelope(t, map[string]any{"items": []any{}}), nil
+			case "orchestration send":
+				mu.Lock()
+				sendCalls = append(sendCalls, recordedCall{
+					args:  append([]string(nil), args...),
+					stdin: string(stdin),
+				})
+				if len(sendCalls) >= 2 {
+					steeredDelivered = true
+				}
+				mu.Unlock()
+				return []byte(`{"ok":true,"result":{}}`), nil
+			case "agent read":
+				mu.Lock()
+				readStep++
+				step := readStep
+				steered := steeredDelivered
+				mu.Unlock()
+				if step == 1 {
+					return mustEnvelope(t, map[string]any{"state": "done", "entries": []any{}}), nil
+				}
+				if !steered {
+					select {
+					case workingSeen <- struct{}{}:
+					default:
+					}
+					return mustEnvelope(t, map[string]any{
+						"state": "working",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "查一下日志"},
+							{"kind": "message", "role": "assistant", "text": "先看主服务日志。"},
+							{"kind": "tool", "name": "read_file", "state": "running"},
+						},
+					}), nil
+				}
+				// After steer is delivered: simulate a brief "done" gap on the first
+				// poll after steer (before Orca transitions to working on the steered
+				// message), then working -> done with the updated final reply!
+				mu.Lock()
+				postSteerStep := readStep
+				mu.Unlock()
+				switch {
+				case postSteerStep <= 4:
+					return mustEnvelope(t, map[string]any{
+						"state": "done",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "查一下日志"},
+							{"kind": "message", "role": "assistant", "text": "先看主服务日志。"},
+							{"kind": "tool", "name": "read_file", "state": "completed"},
+						},
+					}), nil
+				case postSteerStep == 5:
+					return mustEnvelope(t, map[string]any{
+						"state": "working",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "查一下日志"},
+							{"kind": "message", "role": "assistant", "text": "先看主服务日志。"},
+							{"kind": "tool", "name": "read_file", "state": "completed"},
+							{"kind": "message", "role": "user", "text": "顺便附上截图里的报错"},
+							{"kind": "message", "role": "assistant", "text": "收到，我一起核对截图报错。"},
+							{"kind": "tool", "name": "execute", "state": "running"},
+						},
+					}), nil
+				default:
+					return mustEnvelope(t, map[string]any{
+						"state": "done",
+						"entries": []map[string]any{
+							{"kind": "message", "role": "user", "text": "查一下日志"},
+							{"kind": "message", "role": "assistant", "text": "先看主服务日志。"},
+							{"kind": "tool", "name": "read_file", "state": "completed"},
+							{"kind": "message", "role": "user", "text": "顺便附上截图里的报错"},
+							{"kind": "message", "role": "assistant", "text": "收到，我一起核对截图报错。"},
+							{"kind": "tool", "name": "execute", "state": "completed"},
+							{"kind": "message", "role": "assistant", "text": "主服务日志和截图报错都已核对完毕。"},
+						},
+					}), nil
+				}
+			}
+			return nil, fmt.Errorf("unexpected: %v", args)
+		},
+	}
+
+	ag := newTestAgent(t, runner, map[string]any{
+		"cc_data_dir":          dataDir,
+		"sync_needs_you":       false,
+		"attachments_path_map": []any{dataDir + "=/container/data"},
+	})
+	sess, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerer, ok := sess.(core.AgentSessionSteerer)
+	if !ok {
+		t.Fatal("Session does not implement core.AgentSessionSteerer")
+	}
+
+	// 1. Steer when idle must return (false, nil) without calling Orca CLI.
+	accepted, err := steerer.Steer("空闲时插话", "om_idle", nil, nil)
+	if err != nil || accepted {
+		t.Fatalf("Steer while idle = (%v, %v), want (false, nil)", accepted, err)
+	}
+	mu.Lock()
+	if len(sendCalls) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 send calls while idle, got %d", len(sendCalls))
+	}
+	mu.Unlock()
+
+	// 2. Start an active turn, wait until polling is in progress, then Steer with attachment.
+	if err := sess.Send("查一下日志", "om_turn1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-workingSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active working poll")
+	}
+
+	img := []core.ImageAttachment{{FileName: "err.png", MimeType: "image/png", Data: []byte("pngdata")}}
+	accepted, err = steerer.Steer("顺便附上截图里的报错", "om_steer1", img, nil)
+	if err != nil || !accepted {
+		t.Fatalf("Steer during active turn = (%v, %v), want (true, nil)", accepted, err)
+	}
+
+	events := collectTurnEvents(t, sess.Events(), 3*time.Second)
+
+	// Verify pollTurn did NOT exit during the brief "done" gap and delivered the steered final reply.
+	final := events[len(events)-1]
+	if final.Type != core.EventResult || !final.Done || final.Content != "主服务日志和截图报错都已核对完毕。" {
+		t.Fatalf("unexpected final event after steer: %+v (all: %+v)", final, events)
+	}
+
+	// Verify mid-turn events were EventProgress / EventToolUse (no mid-turn EventText).
+	var textCount int
+	for _, ev := range events {
+		if ev.Type == core.EventText {
+			textCount++
+		}
+	}
+	if textCount != 1 {
+		t.Fatalf("expected exactly 1 final EventText, got %d: %+v", textCount, events)
+	}
+
+	// Verify steer CLI call targeted --chat home-steer and mapped attachment path.
+	mu.Lock()
+	if len(sendCalls) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 orchestration send calls, got %d", len(sendCalls))
+	}
+	steerCall := sendCalls[1]
+	mu.Unlock()
+
+	var chatFlag string
+	for i := 0; i < len(steerCall.args)-1; i++ {
+		if steerCall.args[i] == "--chat" {
+			chatFlag = steerCall.args[i+1]
+		}
+	}
+	if chatFlag != "home-steer" {
+		t.Fatalf("steer call --chat = %q, want home-steer (args=%v)", chatFlag, steerCall.args)
+	}
+	wantMapped := "/container/data/orca-attachments/om_steer1/err.png"
+	if !strings.Contains(steerCall.stdin, wantMapped) {
+		t.Fatalf("steer body missing mapped attachment path %q:\n%s", wantMapped, steerCall.stdin)
+	}
+
+	// 3. After turn completes, Steer must again return (false, nil).
+	accepted, err = steerer.Steer("结束后插话", "om_after", nil, nil)
+	if err != nil || accepted {
+		t.Fatalf("Steer after turn done = (%v, %v), want (false, nil)", accepted, err)
+	}
+}
+
+func TestSteerFallsBackOnSendError(t *testing.T) {
+	workingSeen := make(chan struct{}, 1)
+	var sendCount int
+	var mu sync.Mutex
+
+	runner := &mockRunner{
+		handler: func(args []string, _ []byte) ([]byte, error) {
+			switch strings.Join(args[:min(2, len(args))], " ") {
+			case "bot chats":
+				return mustEnvelope(t, map[string]any{
+					"chats": []map[string]any{{"id": "home-err", "home": true}},
+				}), nil
+			case "bot work", "bot item":
+				return mustEnvelope(t, map[string]any{"items": []any{}}), nil
+			case "orchestration send":
+				mu.Lock()
+				sendCount++
+				n := sendCount
+				mu.Unlock()
+				if n == 2 {
+					return nil, errors.New("orca cli busy")
+				}
+				return []byte(`{"ok":true,"result":{}}`), nil
+			case "agent read":
+				select {
+				case workingSeen <- struct{}{}:
+				default:
+				}
+				return mustEnvelope(t, map[string]any{
+					"state":   "working",
+					"entries": []map[string]any{{"kind": "message", "role": "user", "text": "hello"}},
+				}), nil
+			}
+			return nil, fmt.Errorf("unexpected: %v", args)
+		},
+	}
+
+	ag := newTestAgent(t, runner, map[string]any{"sync_needs_you": false})
+	sess, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.Send("hello", "om_1", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-workingSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active poll")
+	}
+
+	accepted, err := sess.(core.AgentSessionSteerer).Steer("interject", "om_2", nil, nil)
+	if err != nil || accepted {
+		t.Fatalf("Steer on CLI error = (%v, %v), want (false, nil) for clean queue fallback", accepted, err)
+	}
+	_ = sess.(*Session).CancelTurn()
+	_ = collectTurnEvents(t, sess.Events(), 2*time.Second)
 }

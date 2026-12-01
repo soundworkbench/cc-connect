@@ -24,6 +24,47 @@ func toolStepEvent(progressID, toolName, _ string) core.Event {
 	}
 }
 
+const maxProgressSummaryRunes = 120
+
+// progressStepEvent converts a mid-turn assistant message into a cc-connect
+// EventProgress so cc-connect updates the live progress card instead of
+// flushing separate permanent messages mid-turn. Returns ok=false for empty or
+// NO_REPLY-only entries.
+func progressStepEvent(progressID, chatID, rawText string) (core.Event, bool) {
+	summary := formatProgressText(rawText)
+	if summary == "" {
+		return core.Event{}, false
+	}
+	return core.Event{
+		Type:       core.EventProgress,
+		ProgressID: progressID,
+		Content:    summary,
+		SessionID:  chatID,
+	}, true
+}
+
+func formatProgressText(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || isSilentMarker(trimmed) {
+		return ""
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || isSilentMarker(line) {
+			continue
+		}
+		if strings.HasPrefix(line, "|---") || strings.HasPrefix(line, "| ---") {
+			continue
+		}
+		return oneLineClip(line, maxProgressSummaryRunes)
+	}
+	return ""
+}
+
+func isSilentMarker(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "NO_REPLY")
+}
+
 func mapOrcaTool(raw string) (toolName, label string) {
 	name := strings.TrimSpace(raw)
 	lower := strings.ToLower(name)
