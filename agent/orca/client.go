@@ -23,6 +23,7 @@ const (
 	defaultItemPollMs     = 3000
 	defaultReadLimit      = 50
 	defaultCLITimeout     = 20 * time.Second
+	maxAgentSendArgBytes  = 100 * 1024
 )
 
 // cliRunner abstracts execution of the official Orca CLI for testability.
@@ -98,6 +99,29 @@ type orcaEnvelope struct {
 	Error  json.RawMessage `json:"error"`
 }
 
+type orcaCLIError struct {
+	Code    string
+	Message string
+}
+
+func (e *orcaCLIError) Error() string {
+	if e.Code != "" && e.Message != "" {
+		return "orca: " + e.Code + ": " + e.Message
+	}
+	if e.Message != "" {
+		return "orca: " + e.Message
+	}
+	if e.Code != "" {
+		return "orca: " + e.Code
+	}
+	return "orca: command returned ok=false"
+}
+
+func isAgentUnknownError(err error) bool {
+	var cliErr *orcaCLIError
+	return errors.As(err, &cliErr) && cliErr.Code == "agent_unknown"
+}
+
 func decodeOrcaResult(raw []byte, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -108,7 +132,7 @@ func decodeOrcaResult(raw []byte, dst any) error {
 		return fmt.Errorf("orca: decode response: %w", err)
 	}
 	if env.OK != nil && !*env.OK {
-		return fmt.Errorf("orca: %s", extractOrcaError(env.Error))
+		return extractOrcaError(env.Error)
 	}
 	payload := env.Result
 	if len(payload) == 0 {
@@ -123,29 +147,23 @@ func decodeOrcaResult(raw []byte, dst any) error {
 	return nil
 }
 
-func extractOrcaError(raw json.RawMessage) string {
+func extractOrcaError(raw json.RawMessage) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return "command returned ok=false"
+		return &orcaCLIError{Message: "command returned ok=false"}
 	}
 	var str string
 	if json.Unmarshal(trimmed, &str) == nil && str != "" {
-		return str
+		return &orcaCLIError{Message: str}
 	}
 	var obj struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}
 	if json.Unmarshal(trimmed, &obj) == nil && (obj.Message != "" || obj.Code != "") {
-		if obj.Code != "" && obj.Message != "" {
-			return obj.Code + ": " + obj.Message
-		}
-		if obj.Message != "" {
-			return obj.Message
-		}
-		return obj.Code
+		return &orcaCLIError{Code: obj.Code, Message: obj.Message}
 	}
-	return string(trimmed)
+	return &orcaCLIError{Message: string(trimmed)}
 }
 
 type orcaChat struct {
@@ -238,6 +256,30 @@ type sendMessageReq struct {
 	ChatID     string
 	ItemNumber int
 	Files      []string
+}
+
+// sendAgentMessage sends a plain user message directly to an Orca chat session
+// via `orca agent send`, avoiding the inter-agent mail envelope (`botRequest`
+// and `[Reply: orca orchestration reply --id ...]`) injected by `orchestration send`.
+func (c *orcaClient) sendAgentMessage(ctx context.Context, chatID, text string) error {
+	ref := strings.TrimSpace(chatID)
+	if ref == "" {
+		return errors.New("orca: agent send requires a chat session ID")
+	}
+	if !strings.HasPrefix(ref, "orca_session_id:") {
+		ref = "orca_session_id:" + ref
+	}
+	// Use `--text=<value>` so messages beginning with `-` are never parsed as flags.
+	raw, err := c.runner.Run(ctx, []string{"agent", "send", "--id", ref, "--text=" + text, "--json"}, nil)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := decodeOrcaResult(raw, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error {
