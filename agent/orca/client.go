@@ -23,8 +23,22 @@ const (
 	defaultItemPollMs     = 3000
 	defaultReadLimit      = 50
 	defaultCLITimeout     = 20 * time.Second
+	defaultWaitSliceSec   = 10
 	maxAgentSendArgBytes  = 100 * 1024
 )
+
+// execExitError wraps a non-zero exit from the Orca CLI while retaining its
+// stdout so commands like `orca agent wait` (which emit structured JSON with
+// exit code 2 for timed_out or exit code 1 for unproven/fenced/refused) can
+// still decode their JSON payload.
+type execExitError struct {
+	exitCode int
+	stdout   []byte
+	err      error
+}
+
+func (e *execExitError) Error() string { return e.err.Error() }
+func (e *execExitError) Unwrap() error { return e.err }
 
 // cliRunner abstracts execution of the official Orca CLI for testability.
 type cliRunner interface {
@@ -63,7 +77,16 @@ func (r *execRunner) Run(ctx context.Context, args []string, stdin []byte) ([]by
 		if detail == "" {
 			detail = err.Error()
 		}
-		return nil, fmt.Errorf("orca %s: %s: %w", strings.Join(args[:min(len(args), 3)], " "), detail, err)
+		wrapped := fmt.Errorf("orca %s: %s: %w", strings.Join(args[:min(len(args), 3)], " "), detail, err)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && stdout.Len() > 0 {
+			return nil, &execExitError{
+				exitCode: exitErr.ExitCode(),
+				stdout:   append([]byte(nil), stdout.Bytes()...),
+				err:      wrapped,
+			}
+		}
+		return nil, wrapped
 	}
 	return stdout.Bytes(), nil
 }
@@ -258,28 +281,125 @@ type sendMessageReq struct {
 	Files      []string
 }
 
+type agentSendReceipt struct {
+	RequestID     string `json:"requestId"`
+	Delivery      string `json:"delivery"`
+	OrcaSessionID string `json:"orcaSessionId"`
+}
+
+type agentSendResult struct {
+	Status    string           `json:"status"`
+	RequestID string           `json:"requestId"`
+	Receipt   agentSendReceipt `json:"receipt"`
+}
+
+func (r *agentSendResult) requestID() string {
+	if r == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(r.Receipt.RequestID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(r.RequestID)
+}
+
+type agentWaitResult struct {
+	RequestID     string `json:"requestId"`
+	OrcaSessionID string `json:"orcaSessionId"`
+	Status        string `json:"status"` // "done", "timed_out", "unproven", "fenced", "refused"
+	Turn          string `json:"turn"`   // "own", "shared"
+	Outcome       string `json:"outcome"`
+	Stage         string `json:"stage"`     // "queued", "submitted", "turn_running"
+	BlockedOn     string `json:"blockedOn"` // "permission", "question"
+	Reason        string `json:"reason"`
+	Message       string `json:"message"`
+}
+
 // sendAgentMessage sends a plain user message directly to an Orca chat session
 // via `orca agent send`, avoiding the inter-agent mail envelope (`botRequest`
 // and `[Reply: orca orchestration reply --id ...]`) injected by `orchestration send`.
-func (c *orcaClient) sendAgentMessage(ctx context.Context, chatID, text string) error {
+func (c *orcaClient) sendAgentMessage(ctx context.Context, chatID, text string) (*agentSendResult, error) {
+	return c.sendAgentMessageWithOptions(ctx, chatID, text, false)
+}
+
+// steerAgentMessage injects a mid-turn steering message into an active Orca
+// chat session via `orca agent send --now --json` and returns the receipt
+// (including requestId for tracking via `orca agent wait`).
+func (c *orcaClient) steerAgentMessage(ctx context.Context, chatID, text string) (*agentSendResult, error) {
+	return c.sendAgentMessageWithOptions(ctx, chatID, text, true)
+}
+
+func (c *orcaClient) sendAgentMessageWithOptions(ctx context.Context, chatID, text string, now bool) (*agentSendResult, error) {
 	ref := strings.TrimSpace(chatID)
 	if ref == "" {
-		return errors.New("orca: agent send requires a chat session ID")
+		return nil, errors.New("orca: agent send requires a chat session ID")
 	}
 	if !strings.HasPrefix(ref, "orca_session_id:") {
 		ref = "orca_session_id:" + ref
 	}
 	// Use `--text=<value>` so messages beginning with `-` are never parsed as flags.
-	raw, err := c.runner.Run(ctx, []string{"agent", "send", "--id", ref, "--text=" + text, "--json"}, nil)
-	if err != nil {
-		return err
+	args := []string{"agent", "send", "--id", ref, "--text=" + text}
+	if now {
+		args = append(args, "--now")
 	}
+	args = append(args, "--json")
+
+	raw, err := c.runner.Run(ctx, args, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res agentSendResult
 	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := decodeOrcaResult(raw, nil); err != nil {
-			return err
+		if err := decodeOrcaResult(raw, &res); err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(strings.TrimSpace(res.Status), "refused") {
+			return nil, &orcaCLIError{Code: "refused", Message: "agent send refused"}
 		}
 	}
-	return nil
+	return &res, nil
+}
+
+// waitAgentRequest waits up to timeoutSec seconds for the turn handling
+// requestID to finish via `orca agent wait <request-id> --timeout <n> --json`.
+// Orca exits 0 for "done", 2 for "timed_out", and 1 for "unproven"/"fenced"/
+// "refused", emitting structured JSON on stdout in all of those cases.
+func (c *orcaClient) waitAgentRequest(ctx context.Context, requestID string, timeoutSec int) (*agentWaitResult, error) {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		return nil, errors.New("orca: agent wait requires a request ID")
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = defaultWaitSliceSec
+	}
+	if timeoutSec > 600 {
+		timeoutSec = 600
+	}
+	args := []string{"agent", "wait", id, "--timeout", strconv.Itoa(timeoutSec), "--json"}
+	raw, err := c.runner.Run(ctx, args, nil)
+	if err != nil {
+		// Decode structured wait JSON even on expected non-zero exit codes
+		// (exit 2 = timed_out, exit 1 = unproven/fenced/refused).
+		payload := raw
+		if len(bytes.TrimSpace(payload)) == 0 {
+			var exitErr *execExitError
+			if errors.As(err, &exitErr) {
+				payload = exitErr.stdout
+			}
+		}
+		if len(bytes.TrimSpace(payload)) > 0 {
+			var res agentWaitResult
+			if decErr := decodeOrcaResult(payload, &res); decErr == nil && strings.TrimSpace(res.Status) != "" {
+				return &res, nil
+			}
+		}
+		return nil, err
+	}
+	var res agentWaitResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
 }
 
 func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error {

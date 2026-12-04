@@ -263,18 +263,108 @@ var (
 	_ core.Agent                  = (*Agent)(nil)
 	_ core.AgentDoctorInfo        = (*Agent)(nil)
 	_ core.AgentSession           = (*Session)(nil)
+	_ core.AgentSessionSteerer    = (*Session)(nil)
 	_ core.AgentSessionCanceller  = (*Session)(nil)
 	_ core.PermissionApprovalAll  = (*Session)(nil)
 	_ core.BackgroundWorkReporter = (*Session)(nil)
 	_ core.RunningTasksReporter   = (*Session)(nil)
 )
 
+// steerTracker coordinates in-flight mid-turn `orca agent send --now` steers
+// with pollTurn so Turn 1 completing while a steered message is still queued
+// or running as Turn 2 can never prematurely finish pollTurn and drop Turn 2.
+type steerTracker struct {
+	mu              sync.Mutex
+	inFlight        int
+	fallbackPending int
+	fallbackSawUser bool
+	settledSeq      uint64
+	notify          chan struct{}
+}
+
+func newSteerTracker() *steerTracker {
+	return &steerTracker{
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (t *steerTracker) signal() {
+	select {
+	case t.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (t *steerTracker) beginSteer() {
+	t.mu.Lock()
+	t.inFlight++
+	t.mu.Unlock()
+}
+
+func (t *steerTracker) cancelSteer() {
+	t.mu.Lock()
+	if t.inFlight > 0 {
+		t.inFlight--
+	}
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *steerTracker) promoteToFallback() {
+	t.mu.Lock()
+	if t.inFlight > 0 {
+		t.inFlight--
+	}
+	t.fallbackPending++
+	t.fallbackSawUser = false
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *steerTracker) finishSteer() {
+	t.mu.Lock()
+	if t.inFlight > 0 {
+		t.inFlight--
+	}
+	t.settledSeq++
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *steerTracker) observeFallbackEntry(role string) {
+	t.mu.Lock()
+	if t.fallbackPending > 0 {
+		switch role {
+		case "user":
+			t.fallbackSawUser = true
+		case "assistant":
+			if t.fallbackSawUser {
+				t.fallbackPending--
+				t.fallbackSawUser = false
+				t.settledSeq++
+			}
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *steerTracker) hasPendingSteers() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inFlight > 0 || t.fallbackPending > 0
+}
+
+func (t *steerTracker) snapshot() (pending bool, settled uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inFlight > 0 || t.fallbackPending > 0, t.settledSeq
+}
+
 // Session manages one Orca Bot chat session bridged into cc-connect.
-// Note: Session intentionally does NOT implement core.AgentSessionSteerer.
-// Orca queues messages sent during an active turn as a separate next turn
-// rather than merging them into the running turn, so letting cc-connect's
-// engine serialize turns guarantees both Turn 1 and Turn 2 deliver their full
-// replies with zero drops.
+// Mid-turn messages are steered via Orca's native `orca agent send --now`
+// and tracked to completion via `orca agent wait <request-id>`, guaranteeing
+// zero dropped replies whether Orca merges the steer into the running turn
+// ("shared") or queues it as a follow-up turn ("own").
 type Session struct {
 	agent  *Agent
 	client *orcaClient
@@ -294,7 +384,9 @@ type Session struct {
 
 	turnMu     sync.Mutex
 	turnActive bool
+	turnCtx    context.Context
 	turnCancel context.CancelFunc
+	activeTurn *steerTracker
 	turnSeq    atomic.Uint64
 	toolSeq    atomic.Uint64
 	progSeq    atomic.Uint64
@@ -387,6 +479,8 @@ func (s *Session) Close() error {
 			s.turnCancel = nil
 		}
 		s.turnActive = false
+		s.turnCtx = nil
+		s.activeTurn = nil
 		s.turnMu.Unlock()
 
 		s.cancel()
@@ -474,7 +568,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	// first-ever messages before a Home Chat exists still use `orchestration send`.
 	sentViaAgent := false
 	if req.ItemNumber == 0 && targetChatID != "" && len(req.Body) <= maxAgentSendArgBytes {
-		err := s.client.sendAgentMessage(s.ctx, targetChatID, req.Body)
+		_, err := s.client.sendAgentMessage(s.ctx, targetChatID, req.Body)
 		if err == nil {
 			sentViaAgent = true
 		} else if isAgentUnknownError(err) {
@@ -510,7 +604,10 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		s.turnCancel()
 	}
 	turnCtx, turnCancel := context.WithTimeout(s.ctx, s.agent.turnTimeout)
+	turn := newSteerTracker()
+	s.turnCtx = turnCtx
 	s.turnCancel = turnCancel
+	s.activeTurn = turn
 	s.turnActive = true
 	turnID := s.turnSeq.Add(1)
 	s.turnMu.Unlock()
@@ -526,13 +623,125 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 			if s.turnSeq.Load() == turnID {
 				s.turnActive = false
 				s.turnCancel = nil
+				s.turnCtx = nil
+				s.activeTurn = nil
 			}
 			s.turnMu.Unlock()
 		}()
-		s.pollTurn(turnCtx, turnID, targetChatID, baseline)
+		s.pollTurn(turnCtx, turnID, targetChatID, baseline, turn)
 	}()
 
 	return nil
+}
+
+// Steer injects a mid-turn user message into the currently running Orca turn
+// via `orca agent send --now --json` and tracks its returned requestId via
+// `orca agent wait <request-id> --json`. Returns (false, nil) when idle, when
+// the message cannot use `agent send` (item reply, missing chat ID, oversized),
+// or on CLI error so cc-connect's engine safely queues the message instead.
+func (s *Session) Steer(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (bool, error) {
+	if !s.Alive() {
+		return false, nil
+	}
+
+	// Fast idle check before writing attachments to disk.
+	s.turnMu.Lock()
+	active := s.turnActive && s.activeTurn != nil
+	s.turnMu.Unlock()
+	if !active {
+		return false, nil
+	}
+
+	req, targetChatID := s.buildSendRequest(prompt, messageID, images, files, s.CurrentSessionID())
+	if targetChatID == "" || req.ItemNumber > 0 || len(req.Body) > maxAgentSendArgBytes {
+		return false, nil
+	}
+
+	// Atomically check turnActive and reserve an in-flight steer slot under
+	// s.turnMu so pollTurn cannot exit while `orca agent send --now` is running.
+	s.turnMu.Lock()
+	if !s.turnActive || s.activeTurn == nil || s.turnCtx == nil {
+		s.turnMu.Unlock()
+		return false, nil
+	}
+	turn := s.activeTurn
+	turnCtx := s.turnCtx
+	turn.beginSteer()
+	s.turnMu.Unlock()
+
+	res, err := s.client.steerAgentMessage(turnCtx, targetChatID, req.Body)
+	if err != nil {
+		turn.cancelSteer()
+		slog.Warn("orca: mid-turn steer via agent send --now failed; falling back to queue",
+			"bot", s.agent.botID, "chat", targetChatID, "error", err)
+		return false, nil
+	}
+
+	reqID := res.requestID()
+	if reqID == "" {
+		turn.promoteToFallback()
+		return true, nil
+	}
+
+	s.closeMu.Lock()
+	if s.closed.Load() {
+		s.closeMu.Unlock()
+		turn.finishSteer()
+		return true, nil
+	}
+	s.wg.Add(1)
+	s.closeMu.Unlock()
+
+	go s.watchSteeredRequest(turnCtx, targetChatID, reqID, turn)
+	return true, nil
+}
+
+// watchSteeredRequest loops `orca agent wait <request-id>` until Orca confirms
+// the turn that took the steered message has ended (status == "done") or hit a
+// terminal non-done state ("unproven", "fenced", "refused"), or until turnCtx
+// is cancelled (/stop or session close).
+func (s *Session) watchSteeredRequest(turnCtx context.Context, chatID, requestID string, turn *steerTracker) {
+	defer s.wg.Done()
+	defer turn.finishSteer()
+
+	consecutiveErrs := 0
+	for {
+		if turnCtx.Err() != nil {
+			return
+		}
+		res, err := s.client.waitAgentRequest(turnCtx, requestID, defaultWaitSliceSec)
+		if err != nil {
+			if turnCtx.Err() != nil {
+				return
+			}
+			consecutiveErrs++
+			slog.Warn("orca: agent wait failed",
+				"chat", chatID, "request_id", requestID, "attempt", consecutiveErrs, "error", err)
+			if consecutiveErrs >= maxConsecutiveReadErrors {
+				return
+			}
+			select {
+			case <-time.After(s.agent.pollInterval):
+			case <-turnCtx.Done():
+				return
+			}
+			continue
+		}
+		consecutiveErrs = 0
+
+		status := strings.ToLower(strings.TrimSpace(res.Status))
+		switch status {
+		case "timed_out":
+			// Still queued, submitted, or turn_running: keep waiting.
+			continue
+		case "done":
+			return
+		default:
+			slog.Warn("orca: steered agent wait ended without done status",
+				"chat", chatID, "request_id", requestID, "status", res.Status, "reason", res.Reason, "message", res.Message)
+			return
+		}
+	}
 }
 
 func (s *Session) resolveHomeChatAfterSend() string {
@@ -557,7 +766,7 @@ func (s *Session) resolveHomeChatAfterSend() string {
 //   - EventTask for background worker lifecycle transitions
 //   - EventText + EventResult{Done: true} with ONLY the final reply once state settles at "done"
 //   - EventError on timeout or sustained CLI failure
-func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string, baseline []orcaEntry) {
+func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string, baseline []orcaEntry, turn *steerTracker) {
 	if chatID == "" {
 		chatID = s.resolveHomeChatAfterSend()
 		if chatID == "" {
@@ -574,14 +783,15 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 
 	prev := baseline
 	var (
-		sawWorking        bool
-		sawNewActivity    bool
-		sawAssistantMsg   bool
-		pendingAssistant  string
-		lastAssistantText string
-		doneStablePolls   int
-		consecutiveErrs   int
-		lastWorkSync      time.Time
+		sawWorking             bool
+		sawNewActivity         bool
+		sawAssistantMsg        bool
+		pendingAssistant       string
+		lastAssistantText      string
+		doneStablePolls        int
+		consecutiveErrs        int
+		lastWorkSync           time.Time
+		lastObservedSettledSeq uint64
 	)
 
 	flushPendingAsProgress := func() {
@@ -619,6 +829,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 			})
 			return
 		case <-ticker.C:
+		case <-turn.notify:
 		}
 
 		// Periodically sync background workers during long turns.
@@ -627,6 +838,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 			s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
 		}
 
+		_, settledBeforeRead := turn.snapshot()
 		snap, err := s.client.readSession(turnCtx, chatID, s.agent.readLimit)
 		if err != nil {
 			if turnCtx.Err() != nil {
@@ -657,6 +869,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 			sawAssistantMsg = true
 			pendingAssistant = updatedFull
 			lastAssistantText = updatedFull
+			turn.observeFallbackEntry("assistant")
 		}
 
 		for _, entry := range added {
@@ -673,6 +886,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 						sawAssistantMsg = true
 						pendingAssistant = entry.Text
 						lastAssistantText = entry.Text
+						turn.observeFallbackEntry("assistant")
 					}
 				default:
 					// User interjection or system notification between assistant
@@ -680,12 +894,24 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 					if pendingAssistant != "" {
 						flushPendingAsProgress()
 					}
+					turn.observeFallbackEntry(entry.Role)
 				}
 			case "tool":
 				flushPendingAsProgress()
 				pid := fmt.Sprintf("orca-tool-%d", s.toolSeq.Add(1))
 				s.emit(toolStepEvent(pid, entry.Name, entry.State))
 			}
+		}
+
+		// Never settle while any steered request is still in-flight, or if a
+		// steer settled concurrently with readSession (snap may be stale).
+		pendingSteers, settledAfterRead := turn.snapshot()
+		if pendingSteers || settledAfterRead != settledBeforeRead {
+			doneStablePolls = 0
+			continue
+		}
+		if settledBeforeRead != lastObservedSettledSeq {
+			lastObservedSettledSeq = settledBeforeRead
 		}
 
 		state := strings.ToLower(strings.TrimSpace(snap.State))
@@ -709,8 +935,15 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 			if doneStablePolls >= needed {
 				s.turnMu.Lock()
 				if s.turnSeq.Load() == turnID {
+					if turn.hasPendingSteers() {
+						s.turnMu.Unlock()
+						doneStablePolls = 0
+						continue
+					}
 					s.turnActive = false
 					s.turnCancel = nil
+					s.turnCtx = nil
+					s.activeTurn = nil
 				}
 				s.turnMu.Unlock()
 
