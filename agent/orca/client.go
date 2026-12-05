@@ -190,6 +190,87 @@ func extractOrcaError(raw json.RawMessage) error {
 	return &orcaCLIError{Message: string(trimmed)}
 }
 
+type orcaBotInfo struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Agent string `json:"agent"`
+}
+
+type orcaBotsResult struct {
+	Bots []orcaBotInfo `json:"bots"`
+}
+
+func (c *orcaClient) listBots(ctx context.Context) ([]orcaBotInfo, error) {
+	raw, err := c.runner.Run(ctx, []string{"bot", "list", "--json"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res orcaBotsResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	return res.Bots, nil
+}
+
+type orcaRateLimitWindow struct {
+	UsedPercent      float64 `json:"usedPercent"`
+	WindowMinutes    int     `json:"windowMinutes"`
+	ResetsAt         int64   `json:"resetsAt"`
+	ResetDescription string  `json:"resetDescription"`
+}
+
+type orcaRateLimitBucket struct {
+	Name             string  `json:"name"`
+	Group            string  `json:"group"`
+	WindowName       string  `json:"windowName"`
+	UsedPercent      float64 `json:"usedPercent"`
+	WindowMinutes    int     `json:"windowMinutes"`
+	ResetsAt         int64   `json:"resetsAt"`
+	ResetDescription string  `json:"resetDescription"`
+}
+
+type orcaRateLimit struct {
+	Provider  string                `json:"provider"`
+	Session   *orcaRateLimitWindow  `json:"session"`
+	Weekly    *orcaRateLimitWindow  `json:"weekly"`
+	Monthly   *orcaRateLimitWindow  `json:"monthly"`
+	Buckets   []orcaRateLimitBucket `json:"buckets"`
+	UpdatedAt int64                 `json:"updatedAt"`
+	Error     string                `json:"error"`
+	Status    string                `json:"status"`
+}
+
+type orcaAccountListResult struct {
+	RateLimits map[string]json.RawMessage `json:"rateLimits"`
+}
+
+func (c *orcaClient) accountRateLimits(ctx context.Context) (map[string]orcaRateLimit, error) {
+	raw, err := c.runner.Run(ctx, []string{"account", "list", "--json"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res orcaAccountListResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	out := make(map[string]orcaRateLimit)
+	for key, val := range res.RateLimits {
+		trimmed := bytes.TrimSpace(val)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
+		}
+		var rl orcaRateLimit
+		if err := json.Unmarshal(trimmed, &rl); err != nil {
+			continue
+		}
+		if rl.Provider == "" && rl.Status == "" {
+			continue
+		}
+		out[key] = rl
+	}
+	return out, nil
+}
+
 type orcaChat struct {
 	ID             string `json:"id"`
 	Title          string `json:"title"`

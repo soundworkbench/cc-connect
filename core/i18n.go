@@ -466,6 +466,7 @@ const (
 	MsgUsageFetchFailed          MsgKey = "usage_fetch_failed"
 	MsgUsageCLIUnavailable       MsgKey = "usage_cli_unavailable"
 	MsgUsageOnboardingIncomplete MsgKey = "usage_onboarding_incomplete"
+	MsgUsageBackendUnsupported   MsgKey = "usage_backend_unsupported"
 	MsgShutdownRetry             MsgKey = "shutdown_retry"
 	MsgShutdownInterrupted       MsgKey = "shutdown_interrupted"
 
@@ -2829,6 +2830,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "命令列首次初始化尚未完成。請先完成目前帳號的互動式初始化，再查詢 /usage；這不代表現有授權失效。",
 		LangJapanese:           "CLI の初期設定が未完了です。/usage の前にこのアカウントの対話式初期設定を完了してください。既存の認証は有効な場合があります。",
 		LangSpanish:            "La configuración inicial del CLI está incompleta. Complétala para esta cuenta antes de usar /usage; la autenticación existente puede seguir siendo válida.",
+	},
+	MsgUsageBackendUnsupported: {
+		LangEnglish:            "Bot %q uses backend engine %q, which does not expose /usage quota directly.",
+		LangChinese:            "当前机器人 %q 使用的底层引擎 %q 暂不直接提供 /usage 额度查询。",
+		LangTraditionalChinese: "目前機器人 %q 使用的底層引擎 %q 暫不直接提供 /usage 額度查詢。",
+		LangJapanese:           "ボット %q のバックエンドエンジン %q は /usage クォータを直接公開していません。",
+		LangSpanish:            "El bot %q usa el motor %q, que no expone directamente la cuota de /usage.",
 	},
 	MsgMemoryAddUsage: {
 		LangEnglish: "Usage:\n" +

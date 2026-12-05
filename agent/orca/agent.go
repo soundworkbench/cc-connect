@@ -39,10 +39,15 @@ type Agent struct {
 	itemPollEvery      time.Duration
 	readLimit          int
 	syncNeedsYou       bool
-	runnerOverride     cliRunner // nil in production; set in tests
+	usageBin           string
+	usageCmd           []string
+	runnerOverride     cliRunner        // nil in production; set in tests
+	usageExecOverride  usageExecFunc    // nil in production; set in tests
+	nowFunc            func() time.Time // nil in production; set in tests
 
-	mu       sync.Mutex
-	sessions map[*Session]struct{}
+	mu           sync.Mutex
+	sessions     map[*Session]struct{}
+	botInfoCache *cachedBotInfo
 }
 
 // New constructs an Orca Bot agent from cc-connect options.
@@ -149,6 +154,12 @@ func New(opts map[string]any) (core.Agent, error) {
 		}
 	}
 
+	usageBin := getStr("usage_bin")
+	if usageBin == "" {
+		usageBin = getStr("agy_bin")
+	}
+	usageCmd := parseUsageCmdOption(opts["usage_cmd"])
+
 	return &Agent{
 		botID:              botID,
 		orcaBin:            orcaBin,
@@ -163,6 +174,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		itemPollEvery:      time.Duration(itemPollMs) * time.Millisecond,
 		readLimit:          readLimit,
 		syncNeedsYou:       getBool("sync_needs_you", true),
+		usageBin:           usageBin,
+		usageCmd:           usageCmd,
 		sessions:           make(map[*Session]struct{}),
 	}, nil
 }
