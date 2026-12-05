@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"strconv"
@@ -443,6 +444,49 @@ type orcaWorkListResult struct {
 	Workspaces []map[string]any `json:"workspaces"`
 }
 
+type orcaWorktreeAgent struct {
+	OrcaSessionID        string `json:"orcaSessionId"`
+	State                string `json:"state"`
+	AgentType            string `json:"agentType"`
+	TaskTitle            string `json:"taskTitle"`
+	DisplayName          string `json:"displayName"`
+	ConversationName     string `json:"conversationName"`
+	LastAssistantMessage string `json:"lastAssistantMessage"`
+	ToolName             string `json:"toolName"`
+	ToolInput            string `json:"toolInput"`
+	UpdatedAt            int64  `json:"updatedAt"`
+}
+
+type orcaWorktree struct {
+	WorktreeID     string              `json:"worktreeId"`
+	Repo           string              `json:"repo"`
+	Path           string              `json:"path"`
+	Branch         string              `json:"branch"`
+	Bot            string              `json:"bot"`
+	BotHome        bool                `json:"botHome"`
+	DisplayName    string              `json:"displayName"`
+	Status         string              `json:"status"`
+	SidebarStatus  string              `json:"sidebarStatus"`
+	LastActivityAt int64               `json:"lastActivityAt"`
+	Agents         []orcaWorktreeAgent `json:"agents"`
+}
+
+type orcaWorktreePSResult struct {
+	Worktrees []orcaWorktree `json:"worktrees"`
+}
+
+func (c *orcaClient) listWorktrees(ctx context.Context) ([]orcaWorktree, error) {
+	raw, err := c.runner.Run(ctx, []string{"worktree", "ps", "--since", "24h", "--json"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res orcaWorktreePSResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	return res.Worktrees, nil
+}
+
 func (c *orcaClient) listWork(ctx context.Context, botID string) ([]orcaWorkerSnapshot, error) {
 	raw, err := c.runner.Run(ctx, []string{"bot", "work", "list", "--bot", botID, "--json"}, nil)
 	if err != nil {
@@ -456,10 +500,46 @@ func (c *orcaClient) listWork(ctx context.Context, botID string) ([]orcaWorkerSn
 	if len(rows) == 0 && len(res.Workers) > 0 {
 		rows = res.Workers
 	}
+
+	wsNameToID := make(map[string]string, len(res.Workspaces))
+	for _, ws := range res.Workspaces {
+		name := firstNonEmptyStr(ws, "name", "displayName")
+		id := firstNonEmptyStr(ws, "id", "worktreeId")
+		if name != "" && id != "" {
+			wsNameToID[name] = id
+		}
+	}
+
+	botName := strings.TrimSpace(res.BotName)
+	if botName == "" {
+		botName = strings.TrimSpace(botID)
+	}
+
 	out := make([]orcaWorkerSnapshot, 0, len(rows))
+	hasActive := false
 	for _, row := range rows {
 		if snap, ok := parseWorkerRow(row); ok {
+			if snap.BotName == "" {
+				snap.BotName = botName
+			}
+			if snap.WorktreeID == "" && snap.Workspace != "" {
+				if id, ok := wsNameToID[snap.Workspace]; ok {
+					snap.WorktreeID = id
+				}
+			}
+			if snap.Active {
+				hasActive = true
+			}
 			out = append(out, snap)
+		}
+	}
+
+	if hasActive {
+		wts, psErr := c.listWorktrees(ctx)
+		if psErr != nil {
+			slog.Debug("orca: worktree ps enrichment skipped", "bot", botID, "error", psErr)
+		} else if len(wts) > 0 {
+			enrichWorkerSnapshots(out, wts)
 		}
 	}
 	return out, nil

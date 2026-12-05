@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,17 +13,29 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+const defaultWorkerStep = "后台执行中"
+
 // orcaWorkerSnapshot is a normalized view of one Orca background worker
-// reported by `orca bot work list --bot <id> --json`.
+// reported by `orca bot work list --bot <id> --json` and enriched with live
+// activity from `orca worktree ps --since 24h --json`.
 type orcaWorkerSnapshot struct {
-	ID          string
-	Description string
-	Status      string // raw normalized lowercase status
-	Step        string
-	Summary     string
-	Elapsed     time.Duration
-	Active      bool
-	EndStatus   string // "completed", "failed", or "stopped" when !Active
+	ID            string
+	Description   string
+	Status        string // raw normalized lowercase status
+	Step          string
+	Summary       string
+	Elapsed       time.Duration
+	Active        bool
+	EndStatus     string // "completed", "failed", or "stopped" when !Active
+	Workspace     string
+	WorktreeID    string
+	WorktreePath  string
+	OrcaSessionID string
+	Branch        string
+	Repo          string
+	BotName       string
+	RawTitle      string
+	LastActivity  int64
 }
 
 func parseWorkerRow(row map[string]any) (orcaWorkerSnapshot, bool) {
@@ -31,7 +44,8 @@ func parseWorkerRow(row map[string]any) (orcaWorkerSnapshot, bool) {
 		return orcaWorkerSnapshot{}, false
 	}
 
-	desc := firstNonEmptyStr(row, "title", "subject", "taskTitle", "description", "spec", "name", "repo")
+	rawTitle := firstNonEmptyStr(row, "title", "subject", "taskTitle", "description", "spec", "name", "repo")
+	desc := rawTitle
 	if desc == "" {
 		short := id
 		if len(short) > 8 {
@@ -57,15 +71,195 @@ func parseWorkerRow(row map[string]any) (orcaWorkerSnapshot, bool) {
 	}
 
 	return orcaWorkerSnapshot{
-		ID:          id,
-		Description: oneLineClip(desc, 60),
-		Status:      rawStatus,
-		Step:        oneLineClip(step, 80),
-		Summary:     oneLineClip(summary, 300),
-		Elapsed:     elapsed,
-		Active:      active,
-		EndStatus:   endStatus,
+		ID:            id,
+		Description:   oneLineClip(desc, 60),
+		Status:        rawStatus,
+		Step:          oneLineClip(step, 80),
+		Summary:       oneLineClip(summary, 300),
+		Elapsed:       elapsed,
+		Active:        active,
+		EndStatus:     endStatus,
+		Workspace:     firstNonEmptyStr(row, "workspace", "workspaceName", "workspace_name"),
+		WorktreeID:    firstNonEmptyStr(row, "worktreeId", "worktree_id"),
+		WorktreePath:  firstNonEmptyStr(row, "worktreePath", "worktree_path", "path"),
+		OrcaSessionID: firstNonEmptyStr(row, "orcaSessionId", "orca_session_id", "conversationId", "conversation_id", "sessionId", "session_id"),
+		Branch:        firstNonEmptyStr(row, "branch"),
+		Repo:          firstNonEmptyStr(row, "repo"),
+		BotName:       firstNonEmptyStr(row, "botName", "bot_name", "bot"),
+		RawTitle:      rawTitle,
 	}, true
+}
+
+// enrichWorkerSnapshots overlays live tool/message activity from
+// `orca worktree ps --since 24h --json` onto active worker snapshots.
+func enrichWorkerSnapshots(snaps []orcaWorkerSnapshot, worktrees []orcaWorktree) {
+	for i := range snaps {
+		w := &snaps[i]
+		if !w.Active {
+			continue
+		}
+		agent, ok := matchWorkerAgent(*w, worktrees)
+		if !ok {
+			continue
+		}
+		if agent.UpdatedAt > 0 {
+			w.LastActivity = agent.UpdatedAt
+		}
+		if liveStep := formatWorkerLiveStep(agent); liveStep != "" {
+			w.Step = liveStep
+		}
+	}
+}
+
+func formatWorkerLiveStep(a orcaWorktreeAgent) string {
+	if strings.EqualFold(strings.TrimSpace(a.State), "working") && strings.TrimSpace(a.ToolName) != "" {
+		return formatWorkerToolStep(a.ToolName, a.ToolInput)
+	}
+	if msg := formatProgressText(a.LastAssistantMessage); msg != "" {
+		return oneLineClip(msg, maxWorkerStepRunes)
+	}
+	return ""
+}
+
+func matchWorkerAgent(w orcaWorkerSnapshot, worktrees []orcaWorktree) (orcaWorktreeAgent, bool) {
+	// 1. Exact OrcaSessionID match across all worktrees.
+	if w.OrcaSessionID != "" {
+		for _, wt := range worktrees {
+			for _, a := range wt.Agents {
+				if a.OrcaSessionID == w.OrcaSessionID {
+					return a, true
+				}
+			}
+		}
+	}
+
+	// 2. Exact WorktreeID match.
+	if w.WorktreeID != "" {
+		for _, wt := range worktrees {
+			if wt.WorktreeID == w.WorktreeID {
+				return pickWorktreeAgent(w, wt)
+			}
+		}
+	}
+
+	// 3. Exact WorktreePath match.
+	if w.WorktreePath != "" {
+		cleanPath := filepath.Clean(w.WorktreePath)
+		for _, wt := range worktrees {
+			if wt.Path != "" && filepath.Clean(wt.Path) == cleanPath {
+				return pickWorktreeAgent(w, wt)
+			}
+		}
+	}
+
+	// 4. Workspace name or branch match on non-botHome worktrees (prefer same bot).
+	if w.Workspace != "" || w.Branch != "" {
+		var best *orcaWorktree
+		bestScore := -1
+		wantBranch := strings.TrimPrefix(w.Branch, "refs/heads/")
+		for i := range worktrees {
+			wt := &worktrees[i]
+			if wt.BotHome || len(wt.Agents) == 0 {
+				continue
+			}
+			wtBranch := strings.TrimPrefix(wt.Branch, "refs/heads/")
+			wtBase := ""
+			if wt.Path != "" {
+				wtBase = filepath.Base(wt.Path)
+			}
+			matched := false
+			if w.Workspace != "" && (wt.DisplayName == w.Workspace || wtBase == w.Workspace || wtBranch == w.Workspace) {
+				matched = true
+			}
+			if !matched && wantBranch != "" && wtBranch == wantBranch {
+				matched = true
+			}
+			if !matched {
+				continue
+			}
+			score := 0
+			if w.BotName != "" && wt.Bot == w.BotName {
+				score += 4
+			}
+			if w.Repo != "" && wt.Repo == w.Repo {
+				score += 2
+			}
+			if strings.EqualFold(wt.Status, "working") || strings.EqualFold(wt.SidebarStatus, "working") {
+				score += 1
+			}
+			if score > bestScore {
+				bestScore = score
+				best = wt
+			}
+		}
+		if best != nil {
+			return pickWorktreeAgent(w, *best)
+		}
+	}
+
+	// 5. Fallback: match by task title / displayName / conversationName on non-botHome worktrees.
+	if w.RawTitle != "" {
+		var bestAgent orcaWorktreeAgent
+		bestScore := -1
+		for _, wt := range worktrees {
+			if wt.BotHome {
+				continue
+			}
+			for _, a := range wt.Agents {
+				if a.TaskTitle != w.RawTitle && a.DisplayName != w.RawTitle && a.ConversationName != w.RawTitle {
+					continue
+				}
+				score := 0
+				if w.BotName != "" && wt.Bot == w.BotName {
+					score += 4
+				}
+				if strings.EqualFold(a.State, "working") {
+					score += 2
+				}
+				if score > bestScore || (score == bestScore && a.UpdatedAt > bestAgent.UpdatedAt) {
+					bestScore = score
+					bestAgent = a
+				}
+			}
+		}
+		if bestScore >= 0 {
+			return bestAgent, true
+		}
+	}
+
+	return orcaWorktreeAgent{}, false
+}
+
+func pickWorktreeAgent(w orcaWorkerSnapshot, wt orcaWorktree) (orcaWorktreeAgent, bool) {
+	if len(wt.Agents) == 0 {
+		return orcaWorktreeAgent{}, false
+	}
+	if w.OrcaSessionID != "" {
+		for _, a := range wt.Agents {
+			if a.OrcaSessionID == w.OrcaSessionID {
+				return a, true
+			}
+		}
+	}
+	bestIdx := -1
+	bestScore := -1
+	for i, a := range wt.Agents {
+		score := 0
+		if strings.EqualFold(a.State, "working") {
+			score += 4
+		}
+		if w.RawTitle != "" && (a.TaskTitle == w.RawTitle || a.DisplayName == w.RawTitle || a.ConversationName == w.RawTitle) {
+			score += 2
+		}
+		if strings.TrimSpace(a.ToolName) != "" {
+			score += 1
+		}
+		if bestIdx < 0 || score > bestScore || (score == bestScore && a.UpdatedAt > wt.Agents[bestIdx].UpdatedAt) {
+			bestIdx = i
+			bestScore = score
+		}
+	}
+	return wt.Agents[bestIdx], true
 }
 
 func classifyWorkerStatus(status string) (active bool, endStatus string) {
@@ -183,6 +377,9 @@ func (wt *workerTracker) sync(ctx context.Context, client *orcaClient, botID str
 	bgTrue := true
 
 	for _, w := range snaps {
+		if w.Active && w.Step == "" {
+			w.Step = defaultWorkerStep
+		}
 		seenNow[w.ID] = struct{}{}
 		cur := wt.workers[w.ID]
 		if cur == nil {
@@ -199,6 +396,7 @@ func (wt *workerTracker) sync(ctx context.Context, client *orcaClient, botID str
 					Description: w.Description,
 					Background:  &bgTrue,
 					Step:        w.Step,
+					StepCommand: true,
 					Elapsed:     w.Elapsed,
 				},
 			})
@@ -242,6 +440,7 @@ func (wt *workerTracker) sync(ctx context.Context, client *orcaClient, botID str
 					Description: w.Description,
 					Background:  &bgTrue,
 					Step:        w.Step,
+					StepCommand: true,
 					Summary:     w.Summary,
 					Elapsed:     w.Elapsed,
 				},

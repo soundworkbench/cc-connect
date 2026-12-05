@@ -295,6 +295,8 @@ func (m *taskCardManager) handle(e *Engine, p Platform, replyCtx any, agent Agen
 		if len(t.details) > taskCardDetailRows {
 			t.details = t.details[len(t.details)-taskCardDetailRows:]
 		}
+	} else if ev.StepCommand && !t.command {
+		t.command = true
 	}
 	switch ev.Kind {
 	case TaskProgress:

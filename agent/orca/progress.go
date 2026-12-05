@@ -24,7 +24,21 @@ func toolStepEvent(progressID, toolName, _ string) core.Event {
 	}
 }
 
-const maxProgressSummaryRunes = 120
+const (
+	maxProgressSummaryRunes = 120
+	maxWorkerStepRunes      = 40
+)
+
+// formatWorkerToolStep formats an active background worker's current tool call
+// into a concise Chinese step line for task cards, e.g. "执行命令：go test ./...".
+func formatWorkerToolStep(toolName, toolInput string) string {
+	_, label := mapOrcaTool(toolName)
+	input := oneLineClip(strings.TrimSpace(toolInput), 28)
+	if input == "" {
+		return label
+	}
+	return oneLineClip(label+"："+input, maxWorkerStepRunes)
+}
 
 // progressStepEvent converts a mid-turn assistant message into a cc-connect
 // EventProgress so cc-connect updates the live progress card instead of

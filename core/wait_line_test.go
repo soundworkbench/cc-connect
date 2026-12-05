@@ -210,3 +210,84 @@ func TestTaskWaitLineWithoutStepAndForCommands(t *testing.T) {
 		t.Fatalf("start unknown: %+v", s)
 	}
 }
+
+// Background workers (e.g. Orca workers) mark TaskStarted and TaskProgress
+// with StepCommand=true so a long-running worker shows "<Step> · 20 分钟"
+// rather than falsely reporting "模型响应较慢".
+func TestTaskStartedAndProgressPreserveStepCommand(t *testing.T) {
+	shortWaitUnit(t, time.Minute)
+	env := newTaskEnv(t)
+	i := NewI18n(LangChinese)
+
+	// Case 1: TaskStarted with Step + StepCommand=true
+	env.task(TaskEvent{
+		Kind:        TaskStarted,
+		TaskID:      "orca-wk-1",
+		Description: "修复飞书任务卡",
+		Background:  yes(),
+		Step:        "后台执行中",
+		StepCommand: true,
+		Elapsed:     20 * time.Minute,
+	})
+	waitUntil(t, "orca-wk-1 started", func() bool {
+		env.e.taskCards.mu.Lock()
+		defer env.e.taskCards.mu.Unlock()
+		tk := env.e.taskCards.tasks[env.key+"\x00orca-wk-1"]
+		return tk != nil && tk.step == "后台执行中"
+	})
+	env.e.taskCards.mu.Lock()
+	tk1 := env.e.taskCards.tasks[env.key+"\x00orca-wk-1"]
+	tk1.movedAt = time.Now().Add(-20 * time.Minute)
+	s1 := taskShownLocked(i, tk1)
+	env.e.taskCards.mu.Unlock()
+	if got := joinTaskLine(s1.text, s1.time); got != "后台执行中 · 20 分钟" {
+		t.Fatalf("TaskStarted StepCommand line = %q, want %q", got, "后台执行中 · 20 分钟")
+	}
+
+	// TaskProgress updates step while keeping StepCommand=true
+	env.task(TaskEvent{
+		Kind:        TaskProgress,
+		TaskID:      "orca-wk-1",
+		Background:  yes(),
+		Step:        "执行命令：go test -race",
+		StepCommand: true,
+		Elapsed:     20 * time.Minute,
+	})
+	waitUntil(t, "orca-wk-1 progressed", func() bool {
+		env.e.taskCards.mu.Lock()
+		defer env.e.taskCards.mu.Unlock()
+		tk := env.e.taskCards.tasks[env.key+"\x00orca-wk-1"]
+		return tk != nil && tk.step == "执行命令：go test -race"
+	})
+	env.e.taskCards.mu.Lock()
+	tk1.movedAt = time.Now().Add(-20 * time.Minute)
+	s2 := taskShownLocked(i, tk1)
+	env.e.taskCards.mu.Unlock()
+	if got := joinTaskLine(s2.text, s2.time); got != "执行命令：go test -race · 20 分钟" {
+		t.Fatalf("TaskProgress StepCommand line = %q, want %q", got, "执行命令：go test -race · 20 分钟")
+	}
+
+	// Case 2: TaskStarted with empty Step + StepCommand=true still sets t.command
+	env.task(TaskEvent{
+		Kind:        TaskStarted,
+		TaskID:      "orca-wk-2",
+		Description: "空步骤后台任务",
+		Background:  yes(),
+		StepCommand: true,
+		Elapsed:     20 * time.Minute,
+	})
+	waitUntil(t, "orca-wk-2 started", func() bool {
+		env.e.taskCards.mu.Lock()
+		defer env.e.taskCards.mu.Unlock()
+		return env.e.taskCards.tasks[env.key+"\x00orca-wk-2"] != nil
+	})
+	env.e.taskCards.mu.Lock()
+	tk2 := env.e.taskCards.tasks[env.key+"\x00orca-wk-2"]
+	tk2.movedAt = time.Now().Add(-20 * time.Minute)
+	s3 := taskShownLocked(i, tk2)
+	env.e.taskCards.mu.Unlock()
+	if strings.Contains(joinTaskLine(s3.text, s3.time), "模型响应较慢") {
+		t.Fatalf("empty-step StepCommand=true should not show slow model warning: %q", joinTaskLine(s3.text, s3.time))
+	}
+	env.s.events <- Event{Type: EventResult, Content: "已在后台处理", Done: true}
+}
