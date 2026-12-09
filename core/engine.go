@@ -651,6 +651,10 @@ type interactiveState struct {
 	// agentSessionIdleCancel 取消当前会话的 idle 关闭计时器。
 	agentSessionIdleCancel context.CancelFunc
 	agentSessionIdleToken  uint64
+	// foregroundTurnDepth protects a live foreground turn (including
+	// compaction) from the idle-session reaper. It is a depth rather than a
+	// boolean because model-switch compaction can run inside a user turn.
+	foregroundTurnDepth int
 
 	// eventsNeedResync is true when buffered events should be drained before
 	// the next turn (e.g. after an abnormal exit). Defaults to true (safe);
@@ -3470,6 +3474,23 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 	}()
 
+	// Protect the state that owns this session lock for the entire admission
+	// path, including early returns before getOrCreateInteractiveStateWith.
+	// This defer runs before the unlock fallback, so the idle timer is rearmed
+	// while the session is still locked.
+	e.interactiveMu.Lock()
+	existingState := e.interactiveStates[interactiveKey]
+	e.interactiveMu.Unlock()
+	var finishExisting func()
+	if existingState != nil {
+		e.beginForegroundTurn(existingState)
+		var finishOnce sync.Once
+		finishExisting = func() {
+			finishOnce.Do(func() { e.endForegroundTurn(interactiveKey, existingState) })
+		}
+		defer finishExisting()
+	}
+
 	if e.ctx.Err() != nil {
 		return
 	}
@@ -3480,6 +3501,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// question or a thank-you may be answered without the agent (triage.go). Messages queued meanwhile are
 	// picked up as after any turn.
 	if e.triageIdleMessage(p, msg, session, sessions, interactiveKey) {
+		if finishExisting != nil {
+			finishExisting()
+		}
 		session.Unlock(lockGen)
 		unlocked = true
 		e.interactiveMu.Lock()
@@ -3564,7 +3588,24 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		e.compactBeforeModelRecycle(interactiveKey, turnAgent, session, admittedPreview, p, msg.ReplyCtx, notifySwitch)
 		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, msg.executionState)
 	}
-	if state == nil || state.isStopped() {
+	if state == nil {
+		return
+	}
+	// Reuse the entry guard when getOrCreate returned the same state. If the
+	// state was recycled, release the old guard before protecting the new one.
+	finishForeground := finishExisting
+	if state != existingState {
+		if finishExisting != nil {
+			finishExisting()
+		}
+		e.beginForegroundTurn(state)
+		var finishOnce sync.Once
+		finishForeground = func() {
+			finishOnce.Do(func() { e.endForegroundTurn(interactiveKey, state) })
+		}
+		defer finishForeground()
+	}
+	if state.isStopped() {
 		return
 	}
 
@@ -3611,7 +3652,6 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 		return
 	}
-	e.cancelAgentSessionIdleClose(state)
 
 	if workspaceDir != "" && e.workspacePool != nil {
 		ws := e.workspacePool.GetOrCreate(workspaceDir)
@@ -3688,20 +3728,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	// Start unsolicited reader and arm the idle close timer BEFORE draining
 	// queued messages. drainPendingMessages releases the session lock, and
-	// without this ordering the next user message can race in, call
-	// cancelAgentSessionIdleClose (a no-op since nothing was scheduled yet),
-	// and then the late schedule below arms a timer that no subsequent cancel
-	// will catch — closing the live session mid-turn. See #1686 P1-C P1-2.
-	// The schedule's own state checks (agentSession nil, stopped, etc.) and
-	// cleanupInteractiveStateForIdleToken's stale-token guard make it safe to
-	// leave a scheduled timer running across drain.
+	// this ordering keeps the next queued turn from racing a late timer arm.
 	state.mu.Lock()
 	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
 	state.mu.Unlock()
 	if alive {
 		e.startUnsolicitedReader(state, session, sessions, interactiveKey, workspaceDir)
-		e.scheduleAgentSessionIdleClose(interactiveKey, state)
 	}
+	finishForeground()
 
 	// Guard against a narrow race: a message may have been queued between
 	// processInteractiveEvents observing an empty queue and returning here
@@ -4218,6 +4252,42 @@ func (e *Engine) cancelAgentSessionIdleClose(state *interactiveState) {
 	}
 }
 
+// beginForegroundTurn cancels the idle timer and marks a foreground operation
+// active while holding state.mu. The cancel function is invoked after the lock
+// is released so timer goroutines never call back while state.mu is held.
+func (e *Engine) beginForegroundTurn(state *interactiveState) {
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	cancel := state.agentSessionIdleCancel
+	state.agentSessionIdleCancel = nil
+	state.agentSessionIdleToken = 0
+	state.foregroundTurnDepth++
+	state.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// endForegroundTurn drops one foreground-operation guard. The caller keeps
+// the session lock while this runs; scheduleAgentSessionIdleClose therefore
+// cannot lose a newly queued turn to a late timer arm.
+func (e *Engine) endForegroundTurn(sessionKey string, state *interactiveState) {
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	if state.foregroundTurnDepth > 0 {
+		state.foregroundTurnDepth--
+	}
+	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
+	state.mu.Unlock()
+	if alive {
+		e.scheduleAgentSessionIdleClose(sessionKey, state)
+	}
+}
+
 func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interactiveState) {
 	if state == nil {
 		return
@@ -4227,24 +4297,34 @@ func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interac
 		return
 	}
 
-	e.cancelAgentSessionIdleClose(state)
 	ctx, cancel := context.WithCancel(e.ctx)
 	token := e.agentSessionIdleSeq.Add(1)
 	state.mu.Lock()
+	oldCancel := state.agentSessionIdleCancel
 	if state.stopped ||
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
 		state.eventsNeedResync ||
+		state.foregroundTurnDepth > 0 ||
+		state.hold != nil ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
+		state.agentSessionIdleCancel = nil
+		state.agentSessionIdleToken = 0
 		state.mu.Unlock()
 		cancel()
+		if oldCancel != nil {
+			oldCancel()
+		}
 		return
 	}
 	state.agentSessionIdleCancel = cancel
 	state.agentSessionIdleToken = token
 	state.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 
 	go func() {
 		timer := time.NewTimer(timeout)
@@ -4274,6 +4354,7 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		!state.agentSession.Alive() ||
 		state.stopped ||
 		state.eventsNeedResync ||
+		state.foregroundTurnDepth > 0 ||
 		state.pending != nil ||
 		state.hold != nil ||
 		state.pendingUserInput != nil ||
@@ -7189,9 +7270,16 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return false
 		}
 		if len(state.pendingMessages) == 0 {
-			session.Unlock(lockGen)
 			state.mu.Unlock()
-			return true
+			e.scheduleAgentSessionIdleClose(sessionKey, state)
+			state.mu.Lock()
+			if len(state.pendingMessages) == 0 {
+				session.Unlock(lockGen)
+				state.mu.Unlock()
+				return true
+			}
+			state.mu.Unlock()
+			continue
 		}
 		droppedStale, err := e.discardStaleQueuedMessagesLocked(state)
 		if err != nil {
@@ -7206,27 +7294,41 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			)
 		}
 		if len(state.pendingMessages) == 0 {
-			session.Unlock(lockGen)
 			state.mu.Unlock()
-			return true
+			e.scheduleAgentSessionIdleClose(sessionKey, state)
+			state.mu.Lock()
+			if len(state.pendingMessages) == 0 {
+				session.Unlock(lockGen)
+				state.mu.Unlock()
+				return true
+			}
+			state.mu.Unlock()
+			continue
 		}
 		queued, ok := e.popQueuedBatchLocked(state)
 		if !ok {
 			state.mu.Unlock()
 			return false
 		}
+		idleCancel := state.agentSessionIdleCancel
+		state.agentSessionIdleCancel = nil
+		state.agentSessionIdleToken = 0
 		if modelStaleLocked(state, state.agentSession) {
 			// The model changed after this process started: run the queued
 			// turn as a fresh one, which compacts if needed and restarts the
 			// process on the new model. It owns the session lock from here.
 			agent, workspaceDir := state.agent, state.workspaceDir
 			state.mu.Unlock()
+			if idleCancel != nil {
+				idleCancel()
+			}
 			e.acknowledgeQueuedBatch(queued)
 			msg := queuedInput(queued)
 			msg.humanBatch = isHumanQueuedTurn(queued)
 			e.processInteractiveMessageWith(queued.platform, msg, session, agent, sessions, sessionKey, workspaceDir, queued.msgSessionKey, lockGen)
 			return true
 		}
+		state.foregroundTurnDepth++
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.turnInput = queued.retryableInput()
@@ -7234,6 +7336,9 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.fromVoice = queued.fromVoice
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
+		if idleCancel != nil {
+			idleCancel()
+		}
 
 		e.acknowledgeQueuedBatch(queued)
 		e.i18n.DetectAndSet(queued.content)
@@ -7243,6 +7348,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
 		state.mu.Unlock()
 		if as == nil || !as.Alive() {
+			state.mu.Lock()
+			if state.foregroundTurnDepth > 0 {
+				state.foregroundTurnDepth--
+			}
+			state.mu.Unlock()
 			if !queued.scheduledMute {
 				e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "agent session ended"))
 			}
@@ -7287,11 +7397,15 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		// session is still locked, as after any foreground turn: the next
 		// turn must lock the session and stop the reader before it sends.
 		state.mu.Lock()
+		if state.foregroundTurnDepth > 0 {
+			state.foregroundTurnDepth--
+		}
 		alive := state.agentSession == as && as.Alive() && !state.stopped && !state.eventsNeedResync
 		workspaceDir := state.workspaceDir
 		state.mu.Unlock()
 		if alive {
 			e.startUnsolicitedReader(state, session, sessions, sessionKey, workspaceDir)
+			e.scheduleAgentSessionIdleClose(sessionKey, state)
 		}
 	}
 }
@@ -11242,6 +11356,16 @@ func (e *Engine) runCompress(state *interactiveState, session *Session, sessions
 			session.Unlock(lockGen)
 		}
 	}()
+	e.beginForegroundTurn(state)
+	foregroundFinished := false
+	finishForeground := func() {
+		if foregroundFinished {
+			return
+		}
+		foregroundFinished = true
+		e.endForegroundTurn(iKey, state)
+	}
+	defer finishForeground()
 
 	// Stop unsolicited reader before taking event channel ownership.
 	e.stopUnsolicitedReader(state)
@@ -11275,13 +11399,14 @@ func (e *Engine) runCompress(state *interactiveState, session *Session, sessions
 		return
 	}
 
-	e.processCompressEvents(state, session, sessions, iKey, p, replyCtx, &compressUnlocked, auto, lockGen)
+	e.processCompressEvents(state, session, sessions, iKey, p, replyCtx, &compressUnlocked, auto, lockGen, finishForeground)
 }
 
 // processCompressEvents drains agent events after a compress command.
 // Unlike processInteractiveEvents it does NOT record history and treats
 // an empty result as success rather than "(empty response)".
-func (e *Engine) processCompressEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, p Platform, replyCtx any, unlocked *bool, auto bool, lockGen uint64) {
+func (e *Engine) processCompressEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, p Platform, replyCtx any, unlocked *bool, auto bool, lockGen uint64, finish func()) {
+	finishForeground := finish
 	started := time.Now()
 	logCompletion := func(outcome string) {
 		slog.Info("turn complete",
@@ -11392,6 +11517,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			}
 
 			// After compress succeeds, process any queued messages instead of dropping them.
+			finishForeground()
 			e.drainQueuedMessagesAfterCompress(state, session, sessions, sessionKey, unlocked, lockGen)
 			return
 		case EventError:
@@ -11405,6 +11531,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 				e.notifyDroppedQueuedMessages(state, event.Error)
 			} else {
 				// Agent survived — try to process queued messages.
+				finishForeground()
 				e.drainQueuedMessagesAfterCompress(state, session, sessions, sessionKey, unlocked, lockGen)
 			}
 			return

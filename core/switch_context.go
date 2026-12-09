@@ -88,6 +88,16 @@ func (e *Engine) compactBeforeModelRecycle(iKey string, agent Agent, session *Se
 
 	slog.Info("model switch: compacting on the previous model",
 		"session_key", iKey, "from", from, "to", target, "tokens", tokens, "line", line)
+	e.beginForegroundTurn(state)
+	foregroundFinished := false
+	finishForeground := func() {
+		if foregroundFinished {
+			return
+		}
+		foregroundFinished = true
+		e.endForegroundTurn(iKey, state)
+	}
+	defer finishForeground()
 	e.showSwitchNotice(sp, p, replyCtx, notify)
 	e.stopUnsolicitedReader(state)
 	drainEvents(as.Events())
