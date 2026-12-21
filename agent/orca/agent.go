@@ -403,6 +403,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		req.ItemNumber = route.Number
 		req.Type = "handoff"
 		req.Subject = fmt.Sprintf("飞书卡片决策 #%d", route.Number)
+		req.Body = s.withDecisionSync(body, route.Number)
 		req.Files = saved.AllPaths()
 		if route.ChatID != "" {
 			targetChatID = route.ChatID
@@ -702,6 +703,26 @@ func (s *Session) backgroundLoop() {
 	}
 }
 
+// Only the bot in its own session can move a needs_you item to in-progress.
+// Look up the current version at reply time, since the card may be stale.
+func (s *Session) withDecisionSync(body string, number int) string {
+	item, err := s.client.showItem(s.ctx, number)
+	if err != nil {
+		slog.Warn("orca: decision item lookup failed, requesting in-session check", "item", number, "error", err)
+	} else if item.Status != "needs_you" {
+		return body
+	}
+
+	version := "<Version>"
+	instruction := "请先在当前会话执行"
+	if err == nil && item.Version > 0 {
+		version = strconv.Itoa(item.Version)
+	} else {
+		instruction = fmt.Sprintf("请先在当前会话执行 orca bot item show %d 核对 Version，若仍为 needs_you，再执行", number)
+	}
+	return body + fmt.Sprintf("\n\n[Orca 待办同步] %s orca bot item set %d --expected-version %s --status in-progress --comment '飞书决策卡已确认：<简短摘要>' 以消除 Orca 界面的 Needs you 待办，再继续推进或切换 waiting/done。", instruction, number, version)
+}
+
 // RespondPermission handles answers for Orca `needs_you` items when cc-connect
 // falls back to the blocking AskUserQuestion prompt (i.e. [decision] disabled
 // or single-option questions). When [decision] is enabled, cc-connect calls
@@ -727,7 +748,7 @@ func (s *Session) RespondPermission(requestID string, result core.PermissionResu
 		From:       s.agent.senderID,
 		Type:       "handoff",
 		Subject:    fmt.Sprintf("飞书卡片决策 #%d", route.Number),
-		Body:       body,
+		Body:       s.withDecisionSync(body, route.Number),
 		ItemNumber: route.Number,
 	})
 }

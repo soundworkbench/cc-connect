@@ -720,6 +720,71 @@ func TestBackgroundWorkerTaskCardEvents(t *testing.T) {
 	}
 }
 
+func TestSendDecisionSyncNeedsYouBeforeWaiting(t *testing.T) {
+	const decision = "【决定】[#12] 采用哪个方案？：方案 A"
+	for _, tc := range []struct {
+		name, prompt string
+		item         *orcaItem
+		wantLookup   bool
+		wantVersion  string
+	}{
+		{"needs you", decision, &orcaItem{Number: 12, Status: "needs_you", Version: 17}, true, "17"},
+		{"show failed", decision, nil, true, "<Version>"},
+		{"expired without version", "【到期默认】[#12] 继续", &orcaItem{Number: 12, Status: "needs_you"}, true, "<Version>"},
+		{"already handled", decision, &orcaItem{Number: 12, Status: "waiting", Version: 18}, true, ""},
+		{"ordinary message", "请查看 [#12] 的进展", nil, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &mockRunner{handler: func(args []string, _ []byte) ([]byte, error) {
+				if strings.Join(args, " ") == "bot item show 12 --json" {
+					if tc.item == nil {
+						return nil, errors.New("item unavailable")
+					}
+					return mustEnvelope(t, orcaItemShowResult{Item: tc.item}), nil
+				}
+				return []byte(`{"ok":true,"result":{}}`), nil
+			}}
+			ag := newTestAgent(t, runner, map[string]any{"sync_needs_you": false})
+			sess, err := ag.StartSession(context.Background(), "home-test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sess.Send(tc.prompt, "msg", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			var body string
+			var lookedUp bool
+			for _, call := range runner.snapshotCalls() {
+				switch cmd := strings.Join(call.args, " "); {
+				case cmd == "bot item show 12 --json":
+					lookedUp = true
+				case strings.HasPrefix(cmd, "bot item "):
+					t.Fatalf("unexpected bridge item command: %s", cmd)
+				case strings.HasPrefix(cmd, "orchestration send "):
+					body = call.stdin
+				}
+			}
+			if lookedUp != tc.wantLookup {
+				t.Fatalf("item lookup = %v, want %v", lookedUp, tc.wantLookup)
+			}
+			if tc.wantVersion == "" {
+				if body != tc.prompt {
+					t.Fatalf("body = %q, want unchanged %q", body, tc.prompt)
+				}
+				return
+			}
+			wantSet := "orca bot item set 12 --expected-version " + tc.wantVersion + " --status in-progress --comment '飞书决策卡已确认："
+			if !strings.HasPrefix(body, tc.prompt+"\n\n[Orca 待办同步]") || !strings.Contains(body, wantSet) {
+				t.Fatalf("decision or sync instruction missing: %q", body)
+			}
+			if strings.Contains(body, "orca bot item show 12") != (tc.wantVersion == "<Version>") {
+				t.Fatalf("incorrect version lookup instruction: %q", body)
+			}
+		})
+	}
+}
+
 func TestNeedsYouItemBridgedToDecisionCardAndFallback(t *testing.T) {
 	var itemListCall int
 	var readCall int
@@ -770,6 +835,9 @@ func TestNeedsYouItemBridgedToDecisionCardAndFallback(t *testing.T) {
 					},
 				}), nil
 			case strings.HasPrefix(cmd, "bot item show"):
+				if args[3] == "15" {
+					return mustEnvelope(t, orcaItemShowResult{Item: &orcaItem{Number: 15, Status: "needs_you", Version: 8}}), nil
+				}
 				return mustEnvelope(t, map[string]any{
 					"item": map[string]any{
 						"number":      12,
@@ -877,6 +945,9 @@ func TestNeedsYouItemBridgedToDecisionCardAndFallback(t *testing.T) {
 	for _, c := range runner.snapshotCalls() {
 		joined := strings.Join(c.args, " ")
 		if strings.Contains(joined, "orchestration send") && strings.Contains(joined, "--item 15") && strings.Contains(c.stdin, "继续") {
+			if !strings.Contains(c.stdin, "orca bot item set 15 --expected-version 8 --status in-progress") {
+				t.Fatalf("blocking answer missing sync instruction: %q", c.stdin)
+			}
 			foundFallback = true
 			break
 		}
