@@ -1,0 +1,872 @@
+commit 4fc61946c667c9296514b55b9878622cd7842b21
+Author: jasoncodevault <238844794+jasoncodevault@users.noreply.github.com>
+Date:   Sun Nov 29 03:04:44 2026 -0500
+
+    feat(agent/orca): add attachments_dir, attachments_path_map, and container visibility check
+
+diff --git a/README.md b/README.md
+index 973682cc..2cd62548 100644
+--- a/README.md
++++ b/README.md
+@@ -64,6 +64,20 @@ p2p_thread_isolation = true     # optional: one session per thread in direct cha
+ 
+ 队列合并默认开启，在顶层的 `[queue_batch]` 段设置。全部配置项和默认值见 [soundworkbench/README.md](soundworkbench/README.md#配置项参考)，带注释的示例见 `config.example.toml`。
+ 
++### Orca Bot 适配器与容器化附件目录
++
++当 `[projects.agent] type = "orca"` 且 Orca 运行在容器内时，宿主机桥接进程默认把飞书图片/文件落盘到 `<data_dir>/orca-attachments/<msg_id>/`，容器内的机器人默认无法直接访问该宿主机路径。请按以下两种方式之一配置（详见 [docs/orca.md](docs/orca.md)）：
++
++1. **同路径挂载**：将附件目录挂载到容器内相同路径，可选配置 `attachments_dir` 指定共享目录。
++2. **不同路径挂载 + 路径映射**：配置 `attachments_dir`（宿主机落盘目录）与 `attachments_path_map`（宿主机前缀到容器可见前缀的映射，支持 `"host=bot"` 字符串、数组或 TOML 表），桥接会在发往 Orca 的消息中自动改写为容器内路径。
++
++```toml
++[projects.agent.options]
++bot_id = "<ORCA_BOT_ID>"
++attachments_dir = "/srv/shared/orca-attachments"
++attachments_path_map = "/srv/shared/orca-attachments=/workspace/orca-attachments"
++```
++
+ ## 分支
+ 
+ - `local`：上游发布标签 `v1.5.0` 加本分叉的提交。从这个分支构建。
+diff --git a/agent/orca/agent.go b/agent/orca/agent.go
+index c6d9504a..c0ec165b 100644
+--- a/agent/orca/agent.go
++++ b/agent/orca/agent.go
+@@ -26,18 +26,20 @@ const (
+ // Agent adapts an Orca Bot (accessed via the official `orca` CLI) to
+ // cc-connect's unified core.Agent interface.
+ type Agent struct {
+-	botID          string
+-	orcaBin        string
+-	orcaHome       string
+-	senderID       string
+-	dataDir        string
+-	pollInterval   time.Duration
+-	turnTimeout    time.Duration
+-	workPollEvery  time.Duration
+-	itemPollEvery  time.Duration
+-	readLimit      int
+-	syncNeedsYou   bool
+-	runnerOverride cliRunner // nil in production; set in tests
++	botID              string
++	orcaBin            string
++	orcaHome           string
++	senderID           string
++	dataDir            string
++	attachmentsDir     string
++	attachmentsPathMap []pathMapping
++	pollInterval       time.Duration
++	turnTimeout        time.Duration
++	workPollEvery      time.Duration
++	itemPollEvery      time.Duration
++	readLimit          int
++	syncNeedsYou       bool
++	runnerOverride     cliRunner // nil in production; set in tests
+ 
+ 	mu       sync.Mutex
+ 	sessions map[*Session]struct{}
+@@ -100,6 +102,12 @@ func New(opts map[string]any) (core.Agent, error) {
+ 	if dataDir == "" {
+ 		dataDir = ".cc-connect"
+ 	}
++	customAttachmentsDir := getStr("attachments_dir")
++	attachmentsDir := resolveAttachmentsRoot(dataDir, customAttachmentsDir)
++	attachmentsPathMap, err := parseAttachmentsPathMap(opts["attachments_path_map"])
++	if err != nil {
++		return nil, err
++	}
+ 
+ 	pollMs := getInt("poll_interval_ms", defaultPollIntervalMs)
+ 	if pollMs <= 0 {
+@@ -122,19 +130,40 @@ func New(opts map[string]any) (core.Agent, error) {
+ 		readLimit = defaultReadLimit
+ 	}
+ 
++	if check := inspectAttachmentVisibility(orcaBin, attachmentsDir, customAttachmentsDir != "", attachmentsPathMap); check.Message != "" {
++		attrs := []any{
++			"bot", botID,
++			"orca_bin", orcaBin,
++			"attachments_dir", attachmentsDir,
++		}
++		if check.Reason != "" {
++			attrs = append(attrs, "reason", check.Reason)
++		}
++		if len(attachmentsPathMap) > 0 {
++			attrs = append(attrs, "attachments_path_map", formatPathMappings(attachmentsPathMap))
++		}
++		if check.Level >= slog.LevelWarn {
++			slog.Warn(check.Message, attrs...)
++		} else {
++			slog.Info(check.Message, attrs...)
++		}
++	}
++
+ 	return &Agent{
+-		botID:         botID,
+-		orcaBin:       orcaBin,
+-		orcaHome:      orcaHome,
+-		senderID:      senderID,
+-		dataDir:       dataDir,
+-		pollInterval:  time.Duration(pollMs) * time.Millisecond,
+-		turnTimeout:   time.Duration(turnTimeoutSec) * time.Second,
+-		workPollEvery: time.Duration(workPollMs) * time.Millisecond,
+-		itemPollEvery: time.Duration(itemPollMs) * time.Millisecond,
+-		readLimit:     readLimit,
+-		syncNeedsYou:  getBool("sync_needs_you", true),
+-		sessions:      make(map[*Session]struct{}),
++		botID:              botID,
++		orcaBin:            orcaBin,
++		orcaHome:           orcaHome,
++		senderID:           senderID,
++		dataDir:            dataDir,
++		attachmentsDir:     attachmentsDir,
++		attachmentsPathMap: attachmentsPathMap,
++		pollInterval:       time.Duration(pollMs) * time.Millisecond,
++		turnTimeout:        time.Duration(turnTimeoutSec) * time.Second,
++		workPollEvery:      time.Duration(workPollMs) * time.Millisecond,
++		itemPollEvery:      time.Duration(itemPollMs) * time.Millisecond,
++		readLimit:          readLimit,
++		syncNeedsYou:       getBool("sync_needs_you", true),
++		sessions:           make(map[*Session]struct{}),
+ 	}, nil
+ }
+ 
+@@ -381,7 +410,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment,
+ 		return errors.New("orca: session closed")
+ 	}
+ 
+-	prompt, saved := prepareAttachments(s.agent.dataDir, messageID, prompt, images, files)
++	prompt, saved := prepareAttachments(s.agent.attachmentsDir, messageID, prompt, images, files, s.agent.attachmentsPathMap)
+ 	body := strings.TrimSpace(prompt)
+ 	if body == "" && !saved.Empty() {
+ 		body = "请查看附件。"
+diff --git a/agent/orca/agent_test.go b/agent/orca/agent_test.go
+index f4f571ba..001c00de 100644
+--- a/agent/orca/agent_test.go
++++ b/agent/orca/agent_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"log/slog"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -1216,3 +1217,298 @@ echo '{"ok":true,"result":{"items":[]}}'
+ 		t.Fatalf("sendMessage via script failed: %v", err)
+ 	}
+ }
++
++func TestAttachmentsPathMapParsingAndRewriting(t *testing.T) {
++	t.Run("parse_all_formats", func(t *testing.T) {
++		cases := []struct {
++			name string
++			raw  any
++			want int
++		}{
++			{"nil", nil, 0},
++			{"empty_string", "   ", 0},
++			{"single_string", "/host/a=/bot/a", 1},
++			{"comma_and_semicolon", "/host/a=/bot/a, /host/b/=/bot/b/ ; /host/a/sub=/bot/sub", 3},
++			{"string_slice", []string{"/host/a=/bot/a", "/host/b=/bot/b"}, 2},
++			{"any_slice", []any{"/host/a=/bot/a", "  ", "/host/b=/bot/b"}, 2},
++			{"string_map", map[string]string{"/host/a/": "/bot/a/"}, 1},
++			{"any_map", map[string]any{"/host/a": "/bot/a", "/host/a/deep": "/bot/deep"}, 2},
++		}
++		for _, tc := range cases {
++			t.Run(tc.name, func(t *testing.T) {
++				got, err := parseAttachmentsPathMap(tc.raw)
++				if err != nil {
++					t.Fatalf("parseAttachmentsPathMap(%v) unexpected error: %v", tc.raw, err)
++				}
++				if len(got) != tc.want {
++					t.Fatalf("len(mappings) = %d, want %d (%+v)", len(got), tc.want, got)
++				}
++			})
++		}
++	})
++
++	t.Run("parse_invalid_formats", func(t *testing.T) {
++		badCases := []any{
++			"/host/only-no-equals",
++			"=/bot/only",
++			"/host/only=",
++			[]any{123},
++			map[string]any{"/host/a": 42},
++			12345,
++		}
++		for _, raw := range badCases {
++			if _, err := parseAttachmentsPathMap(raw); err == nil {
++				t.Fatalf("expected error for invalid attachments_path_map %#v", raw)
++			}
++			if _, err := New(map[string]any{"bot_id": "bot-x", "attachments_path_map": raw}); err == nil {
++				t.Fatalf("expected New() error for invalid attachments_path_map %#v", raw)
++			}
++		}
++	})
++
++	t.Run("rewrite_rules_and_boundary_safety", func(t *testing.T) {
++		mappings, err := parseAttachmentsPathMap([]string{
++			"/a/b/=/bot/b/",
++			"/a/b/deep/=/bot/deep",
++			"/mnt/shared=/",
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++
++		cases := []struct {
++			name string
++			in   string
++			want string
++		}{
++			{"exact_match", "/a/b", "/bot/b"},
++			{"exact_match_trailing_slash", "/a/b/", "/bot/b"},
++			{"nested_path", "/a/b/om_1/shot.png", "/bot/b/om_1/shot.png"},
++			{"longest_prefix_wins", "/a/b/deep/om_1/file.pdf", "/bot/deep/om_1/file.pdf"},
++			{"boundary_safety_sibling", "/a/bc/file.png", "/a/bc/file.png"},
++			{"boundary_safety_suffix", "/a/b2/shot.png", "/a/b2/shot.png"},
++			{"map_to_root", "/mnt/shared/om_1/doc.txt", "/om_1/doc.txt"},
++			{"map_to_root_exact", "/mnt/shared", "/"},
++			{"no_match", "/var/other/file.txt", "/var/other/file.txt"},
++		}
++		for _, tc := range cases {
++			t.Run(tc.name, func(t *testing.T) {
++				if got := mapAttachmentPath(tc.in, mappings); got != tc.want {
++					t.Fatalf("mapAttachmentPath(%q) = %q, want %q", tc.in, got, tc.want)
++				}
++			})
++		}
++	})
++}
++
++func TestCustomAttachmentsDirAndPathMapEndToEnd(t *testing.T) {
++	dataDir := t.TempDir()
++	customHostDir := filepath.Join(t.TempDir(), "shared-attachments")
++	var sendCalls []recordedCall
++	var readStep int
++	var mu sync.Mutex
++
++	runner := &mockRunner{
++		handler: func(args []string, stdin []byte) ([]byte, error) {
++			switch strings.Join(args[:min(2, len(args))], " ") {
++			case "bot chats":
++				return mustEnvelope(t, map[string]any{
++					"chats": []map[string]any{{"id": "home-map", "home": true}},
++				}), nil
++			case "bot work", "bot item":
++				return mustEnvelope(t, map[string]any{"items": []any{}}), nil
++			case "orchestration send":
++				mu.Lock()
++				sendCalls = append(sendCalls, recordedCall{
++					args:  append([]string(nil), args...),
++					stdin: string(stdin),
++				})
++				mu.Unlock()
++				return []byte(`{"ok":true,"result":{}}`), nil
++			case "agent read":
++				mu.Lock()
++				readStep++
++				step := readStep
++				mu.Unlock()
++				if step == 1 {
++					return mustEnvelope(t, map[string]any{"state": "done", "entries": []any{}}), nil
++				}
++				return mustEnvelope(t, map[string]any{
++					"state": "done",
++					"entries": []map[string]any{
++						{"kind": "message", "role": "assistant", "text": "已读取容器内附件。"},
++					},
++				}), nil
++			}
++			return nil, fmt.Errorf("unexpected: %v", args)
++		},
++	}
++
++	ag := newTestAgent(t, runner, map[string]any{
++		"cc_data_dir":          dataDir,
++		"attachments_dir":      customHostDir,
++		"attachments_path_map": customHostDir + "/=/workspace/attachments/",
++		"sync_needs_you":       false,
++	})
++	if ag.attachmentsDir != customHostDir {
++		t.Fatalf("attachmentsDir = %q, want %q", ag.attachmentsDir, customHostDir)
++	}
++
++	sess, err := ag.StartSession(context.Background(), "")
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	images := []core.ImageAttachment{
++		{FileName: "screen.png", MimeType: "image/png", Data: []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}},
++	}
++	files := []core.FileAttachment{
++		{FileName: "report.pdf", MimeType: "application/pdf", Data: []byte("%PDF-1.7")},
++	}
++
++	if err := sess.Send("帮我看看附件", "om_map_1", images, files); err != nil {
++		t.Fatalf("Send failed: %v", err)
++	}
++	_ = collectTurnEvents(t, sess.Events(), 3*time.Second)
++
++	// Host files must be saved under customHostDir, NOT under dataDir/orca-attachments.
++	hostImg := filepath.Join(customHostDir, "om_map_1", "screen.png")
++	hostFile := filepath.Join(customHostDir, "om_map_1", "report.pdf")
++	for _, p := range []string{hostImg, hostFile} {
++		if _, err := os.Stat(p); err != nil {
++			t.Fatalf("expected attachment on host at %q: %v", p, err)
++		}
++	}
++	if _, err := os.Stat(filepath.Join(dataDir, "orca-attachments")); !os.IsNotExist(err) {
++		t.Fatalf("default dataDir/orca-attachments should not be created when attachments_dir is set")
++	}
++
++	// Message body must contain rewritten bot-visible container paths, not host paths.
++	mu.Lock()
++	normalCall := sendCalls[0]
++	mu.Unlock()
++	wantImg := "/workspace/attachments/om_map_1/screen.png"
++	wantFile := "/workspace/attachments/om_map_1/report.pdf"
++	if !strings.Contains(normalCall.stdin, "- 图片："+wantImg) ||
++		!strings.Contains(normalCall.stdin, "- 文件："+wantFile) {
++		t.Fatalf("expected mapped container paths in body, got:\n%s", normalCall.stdin)
++	}
++	if strings.Contains(normalCall.stdin, customHostDir) {
++		t.Fatalf("raw host path leaked into message body:\n%s", normalCall.stdin)
++	}
++}
++
++func TestAttachmentVisibilityStartupCheck(t *testing.T) {
++	dir := t.TempDir()
++
++	// Native binary (non-script ELF/binary placeholder)
++	nativeBin := filepath.Join(dir, "orca")
++	if err := os.WriteFile(nativeBin, []byte("\x7fELF\x02\x01\x01\x00"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++
++	// Docker wrapper script
++	dockerWrapper := filepath.Join(dir, "orca-cli")
++	if err := os.WriteFile(dockerWrapper, []byte("#!/bin/sh\nexec docker exec -i orca-box /usr/local/bin/orca \"$@\"\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++
++	// Generic shell wrapper script
++	genericWrapper := filepath.Join(dir, "orca-shim")
++	if err := os.WriteFile(genericWrapper, []byte("#!/bin/sh\nexec /opt/custom/orca \"$@\"\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++
++	attDir := filepath.Join(dir, "attachments")
++	coveredMap, err := parseAttachmentsPathMap(attDir + "=/container/attachments")
++	if err != nil {
++		t.Fatal(err)
++	}
++	uncoveredMap, err := parseAttachmentsPathMap("/some/other/dir=/container/attachments")
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	cases := []struct {
++		name      string
++		orcaBin   string
++		attRoot   string
++		customDir bool
++		pathMap   []pathMapping
++		wantCode  string
++		wantLevel slog.Level
++	}{
++		{
++			name:      "native_default_ok",
++			orcaBin:   nativeBin,
++			attRoot:   attDir,
++			customDir: false,
++			pathMap:   nil,
++			wantCode:  "ok",
++			wantLevel: slog.LevelDebug,
++		},
++		{
++			name:      "docker_wrapper_unmapped_warns",
++			orcaBin:   dockerWrapper,
++			attRoot:   attDir,
++			customDir: false,
++			pathMap:   nil,
++			wantCode:  "container_unmapped",
++			wantLevel: slog.LevelWarn,
++		},
++		{
++			name:      "generic_wrapper_unmapped_warns",
++			orcaBin:   genericWrapper,
++			attRoot:   attDir,
++			customDir: false,
++			pathMap:   nil,
++			wantCode:  "container_unmapped",
++			wantLevel: slog.LevelWarn,
++		},
++		{
++			name:      "binary_name_docker_hint_warns",
++			orcaBin:   filepath.Join(dir, "orca-docker-missing"),
++			attRoot:   attDir,
++			customDir: false,
++			pathMap:   nil,
++			wantCode:  "container_unmapped",
++			wantLevel: slog.LevelWarn,
++		},
++		{
++			name:      "docker_wrapper_with_custom_dir_info",
++			orcaBin:   dockerWrapper,
++			attRoot:   attDir,
++			customDir: true,
++			pathMap:   nil,
++			wantCode:  "container_custom_dir",
++			wantLevel: slog.LevelInfo,
++		},
++		{
++			name:      "docker_wrapper_with_covering_map_info",
++			orcaBin:   dockerWrapper,
++			attRoot:   attDir,
++			customDir: true,
++			pathMap:   coveredMap,
++			wantCode:  "mapped",
++			wantLevel: slog.LevelInfo,
++		},
++		{
++			name:      "map_not_covering_attachments_dir_warns",
++			orcaBin:   dockerWrapper,
++			attRoot:   attDir,
++			customDir: true,
++			pathMap:   uncoveredMap,
++			wantCode:  "mapped_uncovered",
++			wantLevel: slog.LevelWarn,
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			res := inspectAttachmentVisibility(tc.orcaBin, tc.attRoot, tc.customDir, tc.pathMap)
++			if res.Code != tc.wantCode || res.Level != tc.wantLevel {
++				t.Fatalf("inspectAttachmentVisibility() = %+v, want code=%q level=%v", res, tc.wantCode, tc.wantLevel)
++			}
++		})
++	}
++}
+diff --git a/agent/orca/attachments.go b/agent/orca/attachments.go
+index b8813059..5ca586f4 100644
+--- a/agent/orca/attachments.go
++++ b/agent/orca/attachments.go
+@@ -1,13 +1,17 @@
+ package orca
+ 
+ import (
++	"bytes"
+ 	"crypto/rand"
+ 	"encoding/hex"
+ 	"fmt"
++	"io"
+ 	"log/slog"
+ 	"net/http"
+ 	"os"
++	"path"
+ 	"path/filepath"
++	"sort"
+ 	"strings"
+ 	"time"
+ 
+@@ -20,6 +24,280 @@ const (
+ 	maxFileCount       = 10       // Orca per-message non-image file cap
+ )
+ 
++// pathMapping maps a bridge-host directory prefix to the corresponding path
++// prefix visible inside a containerized Orca runtime.
++type pathMapping struct {
++	hostPrefix string
++	botPrefix  string
++}
++
++func parseAttachmentsPathMap(raw any) ([]pathMapping, error) {
++	if raw == nil {
++		return nil, nil
++	}
++
++	var entries []pathMapping
++	addPair := func(hostRaw, botRaw string) error {
++		host := strings.TrimSpace(hostRaw)
++		bot := strings.TrimSpace(botRaw)
++		if host == "" || bot == "" {
++			return fmt.Errorf("orca: invalid attachments_path_map entry %q=%q (both host and bot prefixes are required)", hostRaw, botRaw)
++		}
++		entries = append(entries, pathMapping{
++			hostPrefix: filepath.Clean(host),
++			botPrefix:  cleanBotPrefix(bot),
++		})
++		return nil
++	}
++	parseRule := func(rule string) error {
++		rule = strings.TrimSpace(rule)
++		if rule == "" {
++			return nil
++		}
++		host, bot, ok := strings.Cut(rule, "=")
++		if !ok {
++			return fmt.Errorf("orca: invalid attachments_path_map rule %q (expected hostPrefix=botPrefix)", rule)
++		}
++		return addPair(host, bot)
++	}
++
++	switch v := raw.(type) {
++	case string:
++		for _, tok := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' }) {
++			if err := parseRule(tok); err != nil {
++				return nil, err
++			}
++		}
++	case []string:
++		for _, tok := range v {
++			if err := parseRule(tok); err != nil {
++				return nil, err
++			}
++		}
++	case []any:
++		for _, item := range v {
++			s, ok := item.(string)
++			if !ok {
++				return nil, fmt.Errorf("orca: invalid attachments_path_map list element %T (expected string)", item)
++			}
++			if err := parseRule(s); err != nil {
++				return nil, err
++			}
++		}
++	case map[string]string:
++		for k, val := range v {
++			if err := addPair(k, val); err != nil {
++				return nil, err
++			}
++		}
++	case map[string]any:
++		for k, val := range v {
++			s, ok := val.(string)
++			if !ok {
++				return nil, fmt.Errorf("orca: invalid attachments_path_map value for %q: %T (expected string)", k, val)
++			}
++			if err := addPair(k, s); err != nil {
++				return nil, err
++			}
++		}
++	default:
++		return nil, fmt.Errorf("orca: unsupported attachments_path_map type %T", raw)
++	}
++
++	if len(entries) == 0 {
++		return nil, nil
++	}
++
++	// Sort longest hostPrefix first so more specific prefixes win deterministically.
++	sort.Slice(entries, func(i, j int) bool {
++		if len(entries[i].hostPrefix) != len(entries[j].hostPrefix) {
++			return len(entries[i].hostPrefix) > len(entries[j].hostPrefix)
++		}
++		return entries[i].hostPrefix < entries[j].hostPrefix
++	})
++	return entries, nil
++}
++
++func cleanBotPrefix(p string) string {
++	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
++	return path.Clean(p)
++}
++
++func mapAttachmentPath(hostPath string, mappings []pathMapping) string {
++	if len(mappings) == 0 || strings.TrimSpace(hostPath) == "" {
++		return hostPath
++	}
++	cleanHost := filepath.Clean(hostPath)
++	for _, m := range mappings {
++		if rel, ok := matchHostPrefix(cleanHost, m.hostPrefix); ok {
++			return joinBotPrefix(m.botPrefix, rel)
++		}
++	}
++	return hostPath
++}
++
++func matchesAnyPathMapping(hostPath string, mappings []pathMapping) bool {
++	if len(mappings) == 0 || strings.TrimSpace(hostPath) == "" {
++		return false
++	}
++	cleanHost := filepath.Clean(hostPath)
++	for _, m := range mappings {
++		if _, ok := matchHostPrefix(cleanHost, m.hostPrefix); ok {
++			return true
++		}
++	}
++	return false
++}
++
++func matchHostPrefix(cleanHost, cleanPrefix string) (string, bool) {
++	if cleanPrefix == string(filepath.Separator) {
++		if strings.HasPrefix(cleanHost, string(filepath.Separator)) {
++			return strings.TrimPrefix(cleanHost, string(filepath.Separator)), true
++		}
++		return "", false
++	}
++	if cleanHost == cleanPrefix {
++		return "", true
++	}
++	withSep := cleanPrefix + string(filepath.Separator)
++	if strings.HasPrefix(cleanHost, withSep) {
++		return cleanHost[len(withSep):], true
++	}
++	return "", false
++}
++
++func joinBotPrefix(botPrefix, rel string) string {
++	if rel == "" {
++		return botPrefix
++	}
++	rel = filepath.ToSlash(rel)
++	if botPrefix == "/" {
++		return "/" + rel
++	}
++	return botPrefix + "/" + rel
++}
++
++func formatPathMappings(mappings []pathMapping) string {
++	if len(mappings) == 0 {
++		return ""
++	}
++	parts := make([]string, len(mappings))
++	for i, m := range mappings {
++		parts[i] = m.hostPrefix + "=" + m.botPrefix
++	}
++	return strings.Join(parts, ", ")
++}
++
++func resolveAttachmentsRoot(dataDir, attachmentsDir string) string {
++	if custom := strings.TrimSpace(attachmentsDir); custom != "" {
++		abs, err := filepath.Abs(custom)
++		if err != nil {
++			return filepath.Clean(custom)
++		}
++		return abs
++	}
++	if strings.TrimSpace(dataDir) == "" {
++		dataDir = ".cc-connect"
++	}
++	absDataDir, err := filepath.Abs(dataDir)
++	if err != nil {
++		absDataDir = dataDir
++	}
++	return filepath.Join(absDataDir, "orca-attachments")
++}
++
++type attachmentCheckResult struct {
++	Level   slog.Level
++	Code    string
++	Message string
++	Reason  string
++}
++
++// inspectAttachmentVisibility checks whether orca_bin looks like a wrapper or
++// containerized invocation and whether attachment path configuration is coherent.
++func inspectAttachmentVisibility(orcaBin, attachmentsRoot string, customDir bool, pathMap []pathMapping) attachmentCheckResult {
++	nonNative, reason := detectNonNativeOrcaBin(orcaBin)
++
++	if len(pathMap) > 0 {
++		if !matchesAnyPathMapping(attachmentsRoot, pathMap) {
++			return attachmentCheckResult{
++				Level:   slog.LevelWarn,
++				Code:    "mapped_uncovered",
++				Reason:  reason,
++				Message: "orca: attachments_dir is not covered by any attachments_path_map host prefix; attachment paths will not be rewritten",
++			}
++		}
++		return attachmentCheckResult{
++			Level:   slog.LevelInfo,
++			Code:    "mapped",
++			Reason:  reason,
++			Message: "orca: attachment path mapping enabled for containerized Orca",
++		}
++	}
++
++	if nonNative {
++		if customDir {
++			return attachmentCheckResult{
++				Level:   slog.LevelInfo,
++				Code:    "container_custom_dir",
++				Reason:  reason,
++				Message: "orca: non-native/containerized orca_bin detected with custom attachments_dir; ensure this directory is mounted at the same path inside the container or configure attachments_path_map",
++			}
++		}
++		return attachmentCheckResult{
++			Level:   slog.LevelWarn,
++			Code:    "container_unmapped",
++			Reason:  reason,
++			Message: "orca: non-native/containerized orca_bin detected without attachments_dir or attachments_path_map; mount the attachment directory into the container at the same path or configure attachments_dir + attachments_path_map",
++		}
++	}
++
++	return attachmentCheckResult{
++		Level: slog.LevelDebug,
++		Code:  "ok",
++	}
++}
++
++func detectNonNativeOrcaBin(orcaBin string) (bool, string) {
++	bin := strings.TrimSpace(orcaBin)
++	if bin == "" {
++		return false, ""
++	}
++	lowerBase := strings.ToLower(filepath.Base(bin))
++	for _, hint := range []string{"docker", "podman", "nerdctl", "kubectl", "container", "wrapper"} {
++		if strings.Contains(lowerBase, hint) {
++			return true, "binary_name_" + hint
++		}
++	}
++
++	f, err := os.Open(bin)
++	if err != nil {
++		return false, ""
++	}
++	defer func() { _ = f.Close() }()
++
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() {
++		return false, ""
++	}
++	buf := make([]byte, 4096)
++	n, err := f.Read(buf)
++	if err != nil && err != io.EOF {
++		return false, ""
++	}
++	head := buf[:n]
++	if !bytes.HasPrefix(head, []byte("#!")) {
++		return false, ""
++	}
++	lowerScript := strings.ToLower(string(head))
++	for _, tok := range []string{"docker ", "docker\t", "docker-compose", "podman ", "nerdctl ", "kubectl ", "nsenter ", "ssh "} {
++		if strings.Contains(lowerScript, tok) {
++			return true, "container_wrapper_script"
++		}
++	}
++	return true, "wrapper_script"
++}
++
+ type savedAttachments struct {
+ 	ImagePaths []string
+ 	FilePaths  []string
+@@ -62,25 +340,25 @@ func (a savedAttachments) appendRefsToBody(body string) string {
+ }
+ 
+ // prepareAttachments persists incoming Feishu images and files to
+-// <dataDir>/orca-attachments/<msgDir>/ (mode 0700/0600, readable by the same
+-// host user running Orca). Any attachment that exceeds Orca limits or fails
+-// to write is noted in the returned prompt so the bot knows.
+-func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAttachment, files []core.FileAttachment) (string, savedAttachments) {
++// <attachmentsRoot>/<msgDir>/ (default <dataDir>/orca-attachments/<msgDir>/,
++// mode 0700/0600). When pathMap is non-empty, returned paths are rewritten from
++// bridge-host prefixes to bot-visible prefixes. Any attachment that exceeds
++// Orca limits or fails to write is noted in the returned prompt so the bot knows.
++func prepareAttachments(attachmentsRoot, messageID, prompt string, images []core.ImageAttachment, files []core.FileAttachment, pathMap []pathMapping) (string, savedAttachments) {
+ 	if len(images) == 0 && len(files) == 0 {
+ 		return prompt, savedAttachments{}
+ 	}
+-	if strings.TrimSpace(dataDir) == "" {
+-		dataDir = ".cc-connect"
+-	}
+-	absDataDir, err := filepath.Abs(dataDir)
+-	if err != nil {
+-		absDataDir = dataDir
++	root := strings.TrimSpace(attachmentsRoot)
++	if root == "" {
++		root = resolveAttachmentsRoot("", "")
++	} else if abs, err := filepath.Abs(root); err == nil {
++		root = abs
+ 	}
+ 	scope := sanitizeBaseName(messageID)
+ 	if scope == "" {
+ 		scope = fmt.Sprintf("msg-%d-%s", time.Now().UnixNano(), shortRandHex(4))
+ 	}
+-	dir := filepath.Join(absDataDir, "orca-attachments", scope)
++	dir := filepath.Join(root, scope)
+ 	if err := os.MkdirAll(dir, 0o700); err != nil {
+ 		slog.Warn("orca: create attachments dir failed", "dir", dir, "error", err)
+ 		return appendAttachmentNotes(prompt, []string{"附件目录创建失败，附件未能传入"}), savedAttachments{}
+@@ -108,7 +386,7 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
+ 			notes = append(notes, fmt.Sprintf("图片 %s 保存失败，未传入", name))
+ 			continue
+ 		}
+-		saved.ImagePaths = append(saved.ImagePaths, p)
++		saved.ImagePaths = append(saved.ImagePaths, mapAttachmentPath(p, pathMap))
+ 	}
+ 
+ 	for i, f := range files {
+@@ -133,7 +411,7 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
+ 			notes = append(notes, fmt.Sprintf("文件 %s 保存失败，未传入", name))
+ 			continue
+ 		}
+-		saved.FilePaths = append(saved.FilePaths, p)
++		saved.FilePaths = append(saved.FilePaths, mapAttachmentPath(p, pathMap))
+ 	}
+ 
+ 	return appendAttachmentNotes(prompt, notes), saved
+diff --git a/docs/orca.md b/docs/orca.md
+new file mode 100644
+index 00000000..63c0f01d
+--- /dev/null
++++ b/docs/orca.md
+@@ -0,0 +1,54 @@
++# Orca Bot Adapter (`agent/orca`)
++
++`agent/orca` connects an Orca Bot (via the official `orca` CLI) to `cc-connect` platforms such as Feishu/Lark.
++
++## Containerized Orca & Attachment Directory Visibility
++
++When a user sends images or files through Feishu, `agent/orca` saves them on the bridge host under:
++
++- Default: `<data_dir>/orca-attachments/<msg_id>/`
++- Custom: `<attachments_dir>/<msg_id>/` (when `attachments_dir` is set)
++
++For ordinary messages, the saved paths are embedded in the message body sent to Orca so the bot can read them directly from disk.
++
++If Orca runs inside a **container** with a different filesystem view from the bridge host, the bot cannot open an unmounted host path. Make the attachment directory visible inside the container using one of two approaches:
++
++### Option 1: Mount at the same path
++
++Mount the host attachment directory into the Orca container at the **same path** (optionally setting `attachments_dir` to a dedicated shared directory):
++
++```toml
++[projects.agent]
++type = "orca"
++
++[projects.agent.options]
++bot_id = "<ORCA_BOT_ID>"
++attachments_dir = "/srv/shared/orca-attachments"
++```
++
++### Option 2: Mount at a different path with `attachments_path_map`
++
++Mount `attachments_dir` into the container at a different mount point and configure `attachments_path_map` so `agent/orca` rewrites host path prefixes to container-visible prefixes before sending the message to Orca:
++
++```toml
++[projects.agent]
++type = "orca"
++
++[projects.agent.options]
++bot_id = "<ORCA_BOT_ID>"
++attachments_dir = "/srv/shared/orca-attachments"
++attachments_path_map = "/srv/shared/orca-attachments=/workspace/orca-attachments"
++```
++
++`attachments_path_map` supports:
++- Single or comma/semicolon-separated `"hostPrefix=botPrefix"` string
++- TOML string array: `["/host/a=/bot/a", "/host/b=/bot/b"]`
++- TOML table: `{ "/host/a" = "/bot/a" }`
++
++Matching respects path boundaries (e.g., `/a/b` matches `/a/b` and `/a/b/file.png`, not `/a/bc`) and applies the longest matching prefix first.
++
++## Startup Self-Check
++
++On startup, `agent/orca` inspects `orca_bin`:
++- If `orca_bin` looks like a wrapper script or container invocation (e.g., `docker exec`) and neither `attachments_dir` nor `attachments_path_map` is configured, it logs a warning reminding you to mount the attachment directory or configure path mapping.
++- If `attachments_path_map` is configured but does not cover `attachments_dir`, it logs a warning so path mismatches are caught immediately.

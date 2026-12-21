@@ -1,0 +1,1300 @@
+commit e73180d6501d95adc19c778b99d1b0472845cfc4
+Author: jasoncodevault <238844794+jasoncodevault@users.noreply.github.com>
+Date:   Wed Dec 16 19:19:07 2026 +0900
+
+    fix(orca): track decision handoffs on the original card across chats and restarts
+    
+    Persist intent before dispatch and require a confirmed receipt. Reconcile the scoped item event stream independently of foreground turns, retrying only idempotent card updates.
+
+diff --git a/agent/orca/agent.go b/agent/orca/agent.go
+index 51144a9f..20266e22 100644
+--- a/agent/orca/agent.go
++++ b/agent/orca/agent.go
+@@ -418,7 +418,7 @@ func newSession(parent context.Context, a *Agent, initialChatID string) *Session
+ 		cancel:  cancel,
+ 		events:  make(chan core.Event, 256),
+ 		workers: newWorkerTracker(),
+-		items:   newItemTracker(),
++		items:   newItemTracker(a.decisionInstance()),
+ 	}
+ 	if initialChatID != "" {
+ 		s.chatID.Store(initialChatID)
+@@ -462,11 +462,11 @@ func (s *Session) CurrentSessionID() string {
+ 	return ""
+ }
+ 
+-func (s *Session) Events() <-chan core.Event        { return s.events }
+-func (s *Session) Alive() bool                      { return !s.closed.Load() && s.ctx.Err() == nil }
++func (s *Session) Events() <-chan core.Event           { return s.events }
++func (s *Session) Alive() bool                         { return !s.closed.Load() && s.ctx.Err() == nil }
+ func (s *Session) SupportsPermissionApprovalAll() bool { return false }
+-func (s *Session) RunningTasks() int                { return s.workers.RunningCount() }
+-func (s *Session) HasBackgroundWork() bool          { return s.Alive() && s.workers.RunningCount() > 0 }
++func (s *Session) RunningTasks() int                   { return s.workers.RunningCount() }
++func (s *Session) HasBackgroundWork() bool             { return s.Alive() && s.workers.RunningCount() > 0 }
+ 
+ func (s *Session) emit(ev core.Event) {
+ 	s.evMu.RLock()
+diff --git a/agent/orca/client.go b/agent/orca/client.go
+index e3669543..cc60b813 100644
+--- a/agent/orca/client.go
++++ b/agent/orca/client.go
+@@ -485,6 +485,11 @@ func (c *orcaClient) waitAgentRequest(ctx context.Context, requestID string, tim
+ }
+ 
+ func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error {
++	_, err := c.runner.Run(ctx, messageArgs(req), []byte(req.Body))
++	return err
++}
++
++func messageArgs(req sendMessageReq) []string {
+ 	msgType := req.Type
+ 	if msgType == "" {
+ 		msgType = "question"
+@@ -513,8 +518,7 @@ func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error
+ 	}
+ 	args = append(args, "--body-file", "-")
+ 
+-	_, err := c.runner.Run(ctx, args, []byte(req.Body))
+-	return err
++	return args
+ }
+ 
+ // orcaWorkListResult decodes `orca bot work list --bot <id> --json`.
+@@ -649,16 +653,23 @@ type orcaItemQuestion struct {
+ 	Decisions []orcaItemDecision `json:"decisions"`
+ }
+ 
++type itemBot struct {
++	BotID string `json:"botId"`
++}
++
+ type orcaItem struct {
+-	UID         string            `json:"uid"`
+-	Number      int               `json:"number"`
+-	Title       string            `json:"title"`
+-	Description string            `json:"description"`
+-	Status      string            `json:"status"`
+-	Version     int               `json:"version"`
+-	LastEventID string            `json:"lastEventId"`
+-	Chat        *orcaItemChat     `json:"chat"`
+-	Question    *orcaItemQuestion `json:"question"`
++	Owner          itemBot           `json:"owner"`
++	Assignee       itemBot           `json:"assignee"`
++	LastActivityAt int64             `json:"lastActivityAt"`
++	UID            string            `json:"uid"`
++	Number         int               `json:"number"`
++	Title          string            `json:"title"`
++	Description    string            `json:"description"`
++	Status         string            `json:"status"`
++	Version        int               `json:"version"`
++	LastEventID    string            `json:"lastEventId"`
++	Chat           *orcaItemChat     `json:"chat"`
++	Question       *orcaItemQuestion `json:"question"`
+ }
+ 
+ type orcaItemListResult struct {
+diff --git a/agent/orca/decision.go b/agent/orca/decision.go
+new file mode 100644
+index 00000000..fcb25dcf
+--- /dev/null
++++ b/agent/orca/decision.go
+@@ -0,0 +1,221 @@
++package orca
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/chenhg5/cc-connect/core"
++)
++
++type itemDecision struct {
++	Instance string
++	Number   int
++	UID, Ask string
++	Index    int
++	Legacy   bool
++}
++
++type itemReceipt struct {
++	Item                      itemDecision
++	MessageID, Binding, After string
++	Version                   int
++	Started                   int64
++}
++
++type itemChange struct {
++	ID   string `json:"id"`
++	Kind string `json:"kind"`
++	At   int64  `json:"at"`
++	Data struct {
++		From, To string
++		Ask      json.RawMessage
++	} `json:"data"`
++}
++
++func encodeDecision[T itemDecision | itemReceipt](v T) string {
++	b, err := json.Marshal(v)
++	if err != nil {
++		panic(err)
++	} // only structs of scalar fields
++	return string(b)
++}
++
++func decisionText(d core.Decision) string {
++	return "【决定】" + d.Question + "：" + d.ChosenLabel()
++}
++
++func (a *Agent) decisionInstance() string {
++	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{a.orcaHome, a.botID, a.senderID, a.dataDir}, "\x00"))))
++}
++
++func decisionBinding(d core.Decision) string {
++	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{d.Project, d.SessionKey, d.MessageID, d.ID, d.Tracking.Source, d.ChosenLabel()}, "\x00"))))
++}
++
++// Old cards have no source metadata. Only a still-open identical question
++// predating the card may be used to reconstruct the binding.
++func (a *Agent) LegacyDecisionSource(d core.Decision) string {
++	if d.HasDefault || d.Form != nil || d.Multi || d.Checklist || d.Danger {
++		return ""
++	}
++	m := decisionItemTagRe.FindStringSubmatch(decisionText(d))
++	if len(m) != 2 {
++		return ""
++	}
++	n, err := strconv.Atoi(m[1])
++	if err != nil || n <= 0 {
++		return ""
++	}
++	return encodeDecision(itemDecision{Instance: a.decisionInstance(), Number: n, Legacy: true})
++}
++
++func (ref *itemDecision) matches(i *orcaItem, d core.Decision) bool {
++	if i.Number != ref.Number || i.UID == "" || i.Status != "needs_you" || i.Question == nil || i.Question.EventID == "" || i.LastEventID == "" || i.Version < 1 || d.ChosenLabel() == "" {
++		return false
++	}
++	if ref.Legacy {
++		if i.LastActivityAt <= 0 || i.LastActivityAt > d.CreatedAt.UnixMilli() {
++			return false
++		}
++		ref.UID, ref.Ask = i.UID, i.Question.EventID
++	} else if i.UID != ref.UID || i.Question.EventID != ref.Ask {
++		return false
++	}
++	for idx, q := range buildUserQuestions(i) {
++		if (!ref.Legacy && idx != ref.Index) || q.Question != d.Question || len(q.Options) != len(d.Options) {
++			continue
++		}
++		match := true
++		for k, opt := range q.Options {
++			if d.Options[k] != opt.Label {
++				match = false
++				break
++			}
++		}
++		if match {
++			ref.Index = idx
++			return true
++		}
++	}
++	return false
++}
++
++func (a *Agent) SubmitDecision(ctx context.Context, d core.Decision) (string, core.MsgKey) {
++	var ref itemDecision
++	if json.Unmarshal([]byte(d.Tracking.Source), &ref) != nil || ref.Instance != a.decisionInstance() || ref.Number <= 0 {
++		return "", core.MsgDecisionStale
++	}
++	c := a.client()
++	i, err := c.showItem(ctx, ref.Number)
++	if err != nil {
++		return "", core.MsgDecisionRejected
++	}
++	if i.Owner.BotID != a.botID || (i.Assignee.BotID != "" && i.Assignee.BotID != a.botID) || !ref.matches(i, d) {
++		return "", core.MsgDecisionStale
++	}
++	r := itemReceipt{Item: ref, After: i.LastEventID, Version: i.Version, Started: a.now().UnixMilli(), Binding: decisionBinding(d)}
++	req := sendMessageReq{BotID: a.botID, From: a.senderID, Type: "handoff", Subject: fmt.Sprintf("飞书卡片决策 #%d", ref.Number), Body: decisionText(d), ItemNumber: ref.Number}
++	raw, err := c.runner.Run(ctx, append(messageArgs(req), "--json"), []byte(req.Body))
++	var exit *execExitError
++	if errors.As(err, &exit) {
++		raw = exit.stdout
++	}
++	var env orcaEnvelope
++	if json.Unmarshal(raw, &env) != nil || env.OK == nil {
++		return "", core.MsgDecisionUnconfirmed
++	}
++	if !*env.OK {
++		return "", core.MsgDecisionRejected
++	}
++	var receipt struct {
++		MessageID string `json:"messageId"`
++		Message   struct {
++			ID string `json:"id"`
++		} `json:"message"`
++	}
++	if err != nil || json.Unmarshal(env.Result, &receipt) != nil {
++		return "", core.MsgDecisionUnconfirmed
++	}
++	r.MessageID = strings.TrimSpace(receipt.MessageID)
++	if r.MessageID == "" {
++		r.MessageID = strings.TrimSpace(receipt.Message.ID)
++	}
++	if r.MessageID == "" {
++		return "", core.MsgDecisionUnconfirmed
++	}
++	return encodeDecision(r), core.MsgDecisionAccepted
++}
++
++// DecisionStatus reads only the item event suffix after the pre-submit
++// snapshot. A new ask, reopening, or reassignment invalidates this operation.
++// The completing actor's chat can differ from the question's chat.
++func (a *Agent) DecisionStatus(ctx context.Context, d core.Decision) core.MsgKey {
++	var r itemReceipt
++	if json.Unmarshal([]byte(d.Tracking.Receipt), &r) != nil || r.Item.Instance != a.decisionInstance() || r.Binding != decisionBinding(d) || r.MessageID == "" || r.After == "" || r.Item.UID == "" || r.Item.Ask == "" {
++		return core.MsgDecisionStale
++	}
++	args := []string{"bot", "item", "show", strconv.Itoa(r.Item.Number), "--after", r.After, "--json"}
++	raw, err := a.client().runner.Run(ctx, args, nil)
++	var snapshot struct {
++		Item   orcaItem
++		Events []itemChange
++	}
++	if err != nil || decodeOrcaResult(raw, &snapshot) != nil {
++		return core.MsgDecisionUnknown
++	}
++	i := snapshot.Item
++	if i.UID == "" || i.Number == 0 || i.Owner.BotID == "" || i.Version < r.Version {
++		return core.MsgDecisionUnknown
++	}
++	if i.Number != r.Item.Number || i.UID != r.Item.UID || i.Owner.BotID != a.botID || (i.Assignee.BotID != "" && i.Assignee.BotID != a.botID) || (i.Question != nil && i.Question.EventID != r.Item.Ask) {
++		return core.MsgDecisionStale
++	}
++	status := r.transition(i, snapshot.Events)
++	if a.now().Sub(time.UnixMilli(r.Started)) < a.turnTimeout && (status == core.MsgDecisionRunning || (i.Status == "needs_you" && status == core.MsgDecisionUnknown)) {
++		return core.MsgDecisionAccepted
++	}
++	return status
++}
++
++func (r itemReceipt) transition(i orcaItem, events []itemChange) core.MsgKey {
++	state := "needs_you"
++	for _, event := range events {
++		if event.ID == "" || event.ID == r.After || event.At < r.Started {
++			return core.MsgDecisionUnknown
++		}
++		if len(event.Data.Ask) > 0 && string(event.Data.Ask) != "null" {
++			return core.MsgDecisionStale
++		}
++		if event.Kind != "status" {
++			continue
++		}
++		if event.Data.To == "needs_you" || state == "done" || state == "completed" || state == "cancelled" || state == "canceled" || state == "failed" || state == "error" {
++			return core.MsgDecisionStale
++		}
++		if event.Data.From != state {
++			return core.MsgDecisionUnknown
++		}
++		state = event.Data.To
++	}
++	if i.Status != state || len(events) == 0 || i.Version != r.Version+len(events) || i.LastEventID != events[len(events)-1].ID {
++		return core.MsgDecisionUnknown
++	}
++	switch state {
++	case "done", "completed":
++		return core.MsgDecisionCompleted
++	case "failed", "error":
++		return core.MsgDecisionFailed
++	case "cancelled", "canceled":
++		return core.MsgDecisionCancelled
++	case "in_progress", "working", "running":
++		return core.MsgDecisionRunning
++	default:
++		return core.MsgDecisionUnknown
++	}
++}
+diff --git a/agent/orca/decision_completion_test.go b/agent/orca/decision_completion_test.go
+new file mode 100644
+index 00000000..bf5ae12a
+--- /dev/null
++++ b/agent/orca/decision_completion_test.go
+@@ -0,0 +1,286 @@
++package orca
++
++import (
++	"context"
++	"fmt"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/chenhg5/cc-connect/core"
++)
++
++type decisionPlatform struct {
++	engineStubPlatform
++	nav     core.CardNavigationHandler
++	updates []string
++}
++
++func (p *decisionPlatform) SetCardNavigationHandler(h core.CardNavigationHandler) { p.nav = h }
++
++const testOrigin = "feishu:chat-a:user-a"
++
++func (p *decisionPlatform) PatchCard(_ context.Context, id, key string, c *core.Card) error {
++	if id != "card-1" || key != testOrigin {
++		panic("wrong destination")
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.updates = append(p.updates, c.RenderText())
++	return nil
++}
++
++func TestDecisionCrossChatCompletionWithoutAssistant(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		var sent, reads, listed atomic.Int32
++		runner := &mockRunner{handler: func(args []string, _ []byte) ([]byte, error) {
++			cmd := strings.Join(args[:min(3, len(args))], " ")
++			switch {
++			case strings.HasPrefix(cmd, "bot chats"):
++				return []byte(`{"chats":[{"id":"home","home":true}]}`), nil
++			case strings.HasPrefix(cmd, "bot work"):
++				return []byte(`{"items":[]}`), nil
++			case strings.HasPrefix(cmd, "agent send"):
++				return []byte(`{"ok":true,"result":{}}`), nil
++			case strings.HasPrefix(cmd, "agent read"):
++				if reads.Add(1) == 1 || strings.Contains(cmd, "other") {
++					return []byte(`{"state":"done","entries":[]}`), nil
++				}
++				return []byte(`{"state":"done","entries":[{"kind":"message","role":"assistant","text":"ok"}]}`), nil
++			case cmd == "bot item list":
++				if listed.Add(1) == 1 || sent.Load() > 0 {
++					return []byte(`{"items":[]}`), nil
++				}
++				return []byte(`{"items":[{"number":21,"uid":"uid-a","lastEventId":"e8","status":"needs_you"}]}`), nil
++			case cmd == "bot item show":
++				if sent.Load() > 0 {
++					return []byte(`{"item":{"number":21,"uid":"uid-a","version":4,"owner":{"botId":"bot-a"},"assignee":{"botId":"bot-a"},"status":"done","lastEventId":"e11","chat":{"id":"other"}},"events":[{"at":946684820000,"id":"e9","kind":"status","data":{"from":"needs_you","to":"in_progress"}},{"at":946684821000,"id":"e11","kind":"status","actor":{"botId":"bot-a","chatId":"elsewhere"},"data":{"from":"in_progress","to":"done"}}]}`), nil
++				}
++				return []byte(`{"item":{"number":21,"uid":"uid-a","version":2,"owner":{"botId":"bot-a"},"assignee":{"botId":"bot-a"},"status":"needs_you","lastEventId":"e8","chat":{"id":"other"},"question":{"eventId":"e8","decisions":[{"question":"Deploy?","replies":[{"label":"Yes"},{"label":"No"}]}]}}}`), nil
++			case strings.HasPrefix(cmd, "orchestration send"):
++				if !strings.Contains(strings.Join(args, " "), "--item 21") {
++					return nil, fmt.Errorf("wrong item")
++				}
++				sent.Add(1)
++				return []byte(`{"ok":true,"result":{"messageId":"msg-a","id":"msg-a","status":"sent"}}`), nil
++			}
++			return nil, fmt.Errorf("unexpected command %s", cmd)
++		}}
++		ag := newTestAgent(t, runner, map[string]any{"bot_id": "bot-a", "turn_timeout_sec": 1800, "poll_interval_ms": 1000, "item_poll_interval_ms": 5000, "work_poll_interval_ms": 5000})
++		p := &decisionPlatform{}
++		dir := t.TempDir()
++		eng := core.NewEngine("example", ag, []core.Platform{p}, filepath.Join(dir, "sessions.json"), core.LangChinese)
++		ds, err := core.NewDecisionStore(dir)
++		if err != nil {
++			t.Fatal(err)
++		}
++		eng.SetDecisionStore(ds, 12)
++		if err := eng.Start(); err != nil {
++			t.Fatal(err)
++		}
++		defer eng.Stop()
++		eng.ReceiveMessage(p, &core.Message{SessionKey: testOrigin, UserID: "user-a", Platform: "feishu", Content: "start", MessageID: "first", ReplyCtx: "ctx"})
++		time.Sleep(12 * time.Second)
++		synctest.Wait()
++		if len(p.cards) != 1 || p.nav == nil {
++			t.Fatalf("cards=%d nav=%v", len(p.cards), p.nav != nil)
++		}
++		var action string
++		for _, el := range p.cards[0].Elements {
++			if row, ok := el.(core.CardActions); ok {
++				action = row.Buttons[0].Value
++				break
++			}
++		}
++		if p.nav(action, "feishu:chat-a:user-b") != nil || p.nav(action, "feishu:other:user-a") != nil {
++			t.Fatal("foreign click accepted")
++		}
++		if action == "" || p.nav(action, testOrigin) == nil {
++			t.Fatal("click not handled")
++		}
++		for range 16 {
++			go p.nav(action, testOrigin)
++		}
++		synctest.Wait()
++		if sent.Load() != 1 || len(p.updates) != 2 {
++			t.Fatal("completion not visible at first observation")
++		}
++		time.Sleep(31 * time.Minute)
++		synctest.Wait()
++		t.Logf("business=%d updates=%v sent=%v", sent.Load(), p.updates, p.sent)
++		if reads.Load() > 6 || len(p.sent) != 1 || p.sent[0] != "ok" {
++			t.Fatal("card used foreground chat or produced a duplicate reply")
++		}
++		if sent.Load() != 1 || len(p.updates) != 2 || !strings.Contains(p.updates[0], "受理") || !strings.Contains(p.updates[1], "已完成") {
++			t.Fatal("expected one acceptance and one completion on original card")
++		}
++	})
++}
++
++const questionSnapshot = `{"item":{"number":21,"uid":"uid-a","version":2,"lastActivityAt":1,"owner":{"botId":"bot-a"},"status":"needs_you","lastEventId":"e8","question":{"eventId":"e7","decisions":[{"question":"Deploy?","replies":[{"label":"Yes"},{"label":"No"}]}]}}}`
++
++func decisionFixture(a *Agent) core.Decision {
++	ref := itemDecision{Instance: a.decisionInstance(), Number: 21, UID: "uid-a", Ask: "e7"}
++	return core.Decision{Project: "fixture", ID: "choice", SessionKey: testOrigin, MessageID: "card-1", Question: "[#21] Deploy?", Options: []string{"Yes", "No"}, State: "answered", Chosen: 1, CreatedAt: time.Now(), ResolvedAt: time.Now(), Tracking: &core.DecisionTracking{Source: encodeDecision(ref)}}
++}
++
++func TestDecisionSubmissionRequiresBoundReceipt(t *testing.T) {
++	for _, tc := range []struct {
++		name, snapshot, receipt string
++		want                    core.MsgKey
++		calls                   int
++	}{
++		{"ack", questionSnapshot, `{"ok":true,"result":{"message":{"id":"m"}}}`, core.MsgDecisionAccepted, 1},
++		{"refused", questionSnapshot, `{"ok":false,"error":"private"}`, core.MsgDecisionRejected, 1},
++		{"empty", questionSnapshot, `{"ok":true,"result":{}}`, core.MsgDecisionUnconfirmed, 1},
++		{"transport", questionSnapshot, "", core.MsgDecisionUnconfirmed, 1},
++		{"another bot", strings.ReplaceAll(questionSnapshot, "bot-a", "bot-b"), "", core.MsgDecisionStale, 0},
++		{"replaced", strings.ReplaceAll(questionSnapshot, "uid-a", "uid-b"), "", core.MsgDecisionStale, 0},
++		{"new question", strings.ReplaceAll(questionSnapshot, "e7", "e10"), "", core.MsgDecisionStale, 0},
++		{"closed", strings.ReplaceAll(questionSnapshot, "needs_you", "done"), "", core.MsgDecisionStale, 0},
++		{"modified option", strings.ReplaceAll(questionSnapshot, "No", "Later"), "", core.MsgDecisionStale, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			n := 0
++			a := newTestAgent(t, &mockRunner{handler: func(args []string, body []byte) ([]byte, error) {
++				if args[0] == "bot" {
++					return []byte(tc.snapshot), nil
++				}
++				n++
++				if !strings.Contains(strings.Join(args, " "), "--to bot:bot-a") || !strings.Contains(strings.Join(args, " "), "--item 21 --body-file - --json") || !strings.Contains(string(body), "Yes") {
++					t.Fatal("bad handoff")
++				}
++				if tc.receipt == "" {
++					return nil, context.DeadlineExceeded
++				}
++				return []byte(tc.receipt), nil
++			}}, map[string]any{"bot_id": "bot-a"})
++			d := decisionFixture(a)
++			r, got := a.SubmitDecision(t.Context(), d)
++			if got != tc.want || n != tc.calls || (r != "") != (got == core.MsgDecisionAccepted) {
++				t.Fatalf("got %s, calls=%d", got, n)
++			}
++			d.Tracking.Source = a.LegacyDecisionSource(d)
++			if tc.name == "ack" {
++				if _, got = a.SubmitDecision(t.Context(), d); got != tc.want {
++					t.Fatal("legacy question not validated")
++				}
++			}
++		})
++	}
++}
++
++func statusSnapshot(state string) string {
++	return fmt.Sprintf(`{"item":{"number":21,"uid":"uid-a","version":3,"owner":{"botId":"bot-a"},"status":%q,"lastEventId":"e9"},"events":[{"at":%d,"id":"e9","kind":"status","data":{"from":"needs_you","to":%q}}]}`, state, time.Now().UnixMilli(), state)
++}
++
++func TestDecisionStatusRejectsUnrelatedCompletion(t *testing.T) {
++	var result string
++	a := newTestAgent(t, &mockRunner{handler: func(args []string, _ []byte) ([]byte, error) {
++		if strings.Join(args, " ") != "bot item show 21 --after e8 --json" {
++			t.Fatal("not scoped to submission baseline")
++		}
++		return []byte(result), nil
++	}}, map[string]any{"bot_id": "bot-a"})
++	d := decisionFixture(a)
++	d.Tracking.Receipt = encodeDecision(itemReceipt{Item: itemDecision{Instance: a.decisionInstance(), Number: 21, UID: "uid-a", Ask: "e7"}, MessageID: "m", Binding: decisionBinding(d), After: "e8", Version: 2, Started: time.Now().Add(-time.Hour).UnixMilli()})
++	for _, tc := range []struct {
++		input string
++		want  core.MsgKey
++	}{
++		{statusSnapshot("done"), core.MsgDecisionCompleted},
++		{statusSnapshot("canceled"), core.MsgDecisionCancelled},
++		{statusSnapshot("failed"), core.MsgDecisionFailed},
++		{statusSnapshot("in_progress"), core.MsgDecisionRunning},
++		{statusSnapshot("waiting"), core.MsgDecisionUnknown},
++		{"{}", core.MsgDecisionUnknown},
++		{strings.ReplaceAll(statusSnapshot("done"), "uid-a", "uid-b"), core.MsgDecisionStale},
++		{strings.ReplaceAll(statusSnapshot("done"), "bot-a", "bot-b"), core.MsgDecisionStale},
++		{strings.ReplaceAll(statusSnapshot("done"), "e9", "e8"), core.MsgDecisionUnknown},
++		{strings.ReplaceAll(statusSnapshot("done"), `"from"`, `"ask":{},"from"`), core.MsgDecisionStale},
++		{strings.ReplaceAll(statusSnapshot("done"), `"version":3`, `"version":6`), core.MsgDecisionUnknown},
++	} {
++		result = tc.input
++		if got := a.DecisionStatus(t.Context(), d); got != tc.want {
++			t.Fatalf("got %v want %v", got, tc.want)
++		}
++	}
++	result = statusSnapshot("done")
++	d.SessionKey = "feishu:chat-a:user-b"
++	if a.DecisionStatus(t.Context(), d) != core.MsgDecisionStale {
++		t.Fatal("accepted a receipt from another user")
++	}
++}
++
++func TestDecisionTimeoutRecoveryWithoutResubmission(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		dir := t.TempDir()
++		var submits, state atomic.Int32
++		runner := &mockRunner{handler: func(args []string, _ []byte) ([]byte, error) {
++			if args[0] == "orchestration" {
++				submits.Add(1)
++				return []byte(`{"ok":true,"result":{"messageId":"sent"}}`), nil
++			}
++			if !strings.Contains(strings.Join(args, " "), "--after") {
++				return []byte(questionSnapshot), nil
++			}
++			switch state.Load() {
++			case 0:
++				return []byte(statusSnapshot("in_progress")), nil
++			case 1:
++				return nil, fmt.Errorf("private failure")
++			default:
++				return []byte(statusSnapshot("done")), nil
++			}
++		}}
++		a := newTestAgent(t, runner, map[string]any{"bot_id": "bot-a", "turn_timeout_sec": 1800})
++		p := &decisionPlatform{}
++		start := func(first bool) *core.Engine {
++			ds, err := core.NewDecisionStore(dir)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if first {
++				d := decisionFixture(a)
++				if err := ds.Add(&d); err != nil {
++					t.Fatal(err)
++				}
++			}
++			e := core.NewEngine("fixture", a, []core.Platform{p}, filepath.Join(dir, "sessions.json"), core.LangChinese)
++			e.SetDecisionStore(ds, 12)
++			synctest.Wait()
++			return e
++		}
++		eng := start(true)
++		time.Sleep(30 * time.Minute)
++		synctest.Wait()
++		if len(p.updates) != 2 || !strings.Contains(p.updates[1], "仍在进行") {
++			t.Fatalf("missing running state: %v", p.updates)
++		}
++		state.Store(1)
++		time.Sleep(time.Minute)
++		synctest.Wait()
++		if len(p.updates) != 3 || !strings.Contains(p.updates[2], "待核验") || strings.Contains(p.updates[2], "private") {
++			t.Fatalf("bad unavailable state %v", p.updates)
++		}
++		if err := eng.Stop(); err != nil {
++			t.Fatal(err)
++		}
++		state.Store(2)
++		eng = start(false)
++		time.Sleep(time.Minute)
++		synctest.Wait()
++		if err := eng.Stop(); err != nil {
++			t.Fatal(err)
++		}
++		eng = start(false)
++		defer eng.Stop()
++		if submits.Load() != 1 || len(p.updates) != 4 || !strings.Contains(p.updates[3], "已完成") {
++			t.Fatalf("submits=%d updates=%v", submits.Load(), p.updates)
++		}
++		t.Log("one handoff, accepted → running → unverified → restart → completed once")
++	})
++}
+diff --git a/agent/orca/items.go b/agent/orca/items.go
+index 67a88e0e..30c9af16 100644
+--- a/agent/orca/items.go
++++ b/agent/orca/items.go
+@@ -18,14 +18,11 @@ type itemRoute struct {
+ 	Title  string
+ }
+ 
+-// itemTracker bridges Orca `needs_you` items into cc-connect's native
+-// AskUserQuestion / Decision Card pipeline. When [decision] is enabled in
+-// cc-connect, core.Engine converts EventPermissionRequest(AskUserQuestion)
+-// into non-blocking Feishu decision cards and later delivers the user's pick
+-// back through Session.Send("【决定】[#N] ..."); when [decision] is disabled,
+-// core.Engine uses the blocking AskQuestion card and calls RespondPermission.
+-// Both paths are handled seamlessly.
++// itemTracker attaches durable source identities to needs-you questions.
++// Tracked decisions bypass foreground chat. Blocking questions still use
++// RespondPermission and older callers may send tagged prompts.
+ type itemTracker struct {
++	instance       string
+ 	mu             sync.Mutex
+ 	baselined      bool
+ 	seenEvent      map[int]string       // itemNumber -> last surfaced eventId
+@@ -34,8 +31,9 @@ type itemTracker struct {
+ 	questionRoutes map[string]itemRoute // normalized question -> route
+ }
+ 
+-func newItemTracker() *itemTracker {
++func newItemTracker(instance string) *itemTracker {
+ 	return &itemTracker{
++		instance:       instance,
+ 		seenEvent:      make(map[int]string),
+ 		pendingReq:     make(map[string]itemRoute),
+ 		itemRoutes:     make(map[int]itemRoute),
+@@ -99,11 +97,14 @@ func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID strin
+ 			slog.Warn("orca: show needs-you item failed", "item", summary.Number, "error", err)
+ 			continue
+ 		}
+-		if detail.Status != "needs_you" {
++		if detail.Status != "needs_you" || detail.Number != summary.Number || (summary.UID != "" && detail.UID != summary.UID) || (detail.Owner.BotID != "" && detail.Owner.BotID != botID) {
+ 			continue
+ 		}
+ 		evID := itemEventID(detail)
+ 		questions := buildUserQuestions(detail)
++		for i := range questions {
++			questions[i].DecisionSource = encodeDecision(itemDecision{Instance: it.instance, Number: detail.Number, UID: detail.UID, Ask: evID, Index: i})
++		}
+ 
+ 		it.mu.Lock()
+ 		if prev, ok := it.seenEvent[detail.Number]; ok && prev == evID {
+diff --git a/core/ask_decision.go b/core/ask_decision.go
+index 3c7f8ee8..ac5cbfe0 100644
+--- a/core/ask_decision.go
++++ b/core/ask_decision.go
+@@ -25,7 +25,7 @@ func askDecisionRequests(sessionKey string, questions []UserQuestion) []Decision
+ 		if question == "" {
+ 			question = strings.TrimSpace(q.Header)
+ 		}
+-		req := DecisionRequest{SessionKey: sessionKey, Question: question, NoDefault: true, Multi: q.MultiSelect}
++		req := DecisionRequest{source: q.DecisionSource, SessionKey: sessionKey, Question: question, NoDefault: true, Multi: q.MultiSelect}
+ 		var notes []string
+ 		for _, o := range q.Options {
+ 			label := strings.TrimSpace(o.Label)
+diff --git a/core/cuj_test.go b/core/cuj_test.go
+index af820740..b7874657 100644
+--- a/core/cuj_test.go
++++ b/core/cuj_test.go
+@@ -4112,3 +4112,82 @@ func TestSegmentedCardOpensAtTurnStartBeforeAgentEvent(t *testing.T) {
+ 	}
+ 	s.events <- Event{Type: EventResult, Content: "answer", Done: true}
+ }
++
++// A choice can outlive the foreground session. A new message must still get
++// its own answer while the original card tracks the pending operation.
++type decisionJourneyAgent struct{ resultAgent }
++
++func (*decisionJourneyAgent) LegacyDecisionSource(Decision) string { return "" }
++func (*decisionJourneyAgent) SubmitDecision(context.Context, Decision) (string, MsgKey) {
++	return "receipt", MsgDecisionAccepted
++}
++func (*decisionJourneyAgent) DecisionStatus(context.Context, Decision) MsgKey {
++	return MsgDecisionRunning
++}
++
++type decisionJourneySession struct{ askSession }
++
++func (s *decisionJourneySession) Send(prompt, id string, images []ImageAttachment, files []FileAttachment) error {
++	if prompt == "start" {
++		q := askQuestions[0]
++		q.DecisionSource = "example-choice"
++		s.events <- Event{Type: EventPermissionRequest, RequestID: "choice", ToolName: "AskUserQuestion", Questions: []UserQuestion{q}}
++		return nil
++	}
++	s.events <- Event{Type: EventResult, Content: "answer to " + prompt, Done: true}
++	return nil
++}
++
++func TestCUJ_Decision1_ChatContinuesWhileChoiceRuns(t *testing.T) {
++	p := &decisionPlatform{stubCardPlatform: stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
++	s := &decisionJourneySession{askSession: askSession{events: make(chan Event, 8)}}
++	a := &decisionJourneyAgent{resultAgent{session: s}}
++	dir := t.TempDir()
++	e := NewEngine("example", a, []Platform{p}, filepath.Join(dir, "sessions.json"), LangEnglish)
++	defer e.Stop()
++	ds, err := NewDecisionStore(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	e.SetDecisionStore(ds, 12)
++	send := func(text string) {
++		e.ReceiveMessage(p, &Message{SessionKey: decKey, Platform: p.Name(), UserID: "user", MessageID: text, Content: text, ReplyCtx: "ctx"})
++	}
++	wait := func(check func() bool) {
++		t.Helper()
++		until := time.Now().Add(3 * time.Second)
++		for !check() {
++			if time.Now().After(until) {
++				t.Fatalf("visible answers: %v", p.getSent())
++			}
++			time.Sleep(time.Millisecond)
++		}
++	}
++	send("start")
++	wait(func() bool { return strings.Contains(strings.Join(p.getSent(), " "), "卡片发给你了") })
++	p.dmu.Lock()
++	cards := append([]*Card(nil), p.idCards...)
++	p.dmu.Unlock()
++	if len(cards) != 1 {
++		t.Fatalf("cards = %d", len(cards))
++	}
++	var action string
++	for _, elem := range cards[0].Elements {
++		if row, ok := elem.(CardActions); ok {
++			action = row.Buttons[0].Value
++			break
++		}
++	}
++	if action == "" || e.handleCardNav(action, decKey) == nil {
++		t.Fatal("missing decision action")
++	}
++	wait(func() bool {
++		c := p.patchedCard("om_test")
++		return c != nil && strings.Contains(cardText(c), "Still in progress")
++	})
++	send("followup")
++	wait(func() bool { return strings.Contains(strings.Join(p.getSent(), " "), "answer to followup") })
++	if strings.Contains(strings.Join(p.getSent(), " "), "【决定】") {
++		t.Fatal("choice was also sent as a chat turn")
++	}
++}
+diff --git a/core/decision.go b/core/decision.go
+index 25d44761..69210447 100644
+--- a/core/decision.go
++++ b/core/decision.go
+@@ -53,6 +53,7 @@ var decisionZone = time.FixedZone("CST", 8*3600)
+ // DecisionRequest is the JSON body for POST /decision and the file read by
+ // `cc-connect send --decision`.
+ type DecisionRequest struct {
++	source          string
+ 	Project         string   `json:"project,omitempty"`
+ 	SessionKey      string   `json:"session_key,omitempty"`
+ 	Question        string   `json:"question"`
+@@ -75,6 +76,8 @@ type DecisionRequest struct {
+ 
+ // Decision is one persisted decision card.
+ type Decision struct {
++	Tracking *DecisionTracking `json:"tracking,omitempty"`
++
+ 	ID         string    `json:"id"`
+ 	Project    string    `json:"project"`
+ 	SessionKey string    `json:"session_key"`
+@@ -191,7 +194,7 @@ func (s *DecisionStore) saveLocked() error {
+ 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
+ 	kept := s.list[:0]
+ 	for _, d := range s.list {
+-		if d.State != decisionPending && d.Delivered && d.ResolvedAt.Before(cutoff) {
++		if d.State != decisionPending && d.Delivered && (d.Tracking == nil || d.Tracking.Finished) && d.ResolvedAt.Before(cutoff) {
+ 			continue
+ 		}
+ 		kept = append(kept, d)
+@@ -273,6 +276,10 @@ func (s *DecisionStore) ResolveSet(id string, picks []int, state string) (*Decis
+ 	}
+ 	if err := s.saveLocked(); err != nil {
+ 		slog.Error("decision: persist failed", "id", id, "error", err)
++		if d.Tracking != nil {
++			d.State, d.Chosen, d.ResolvedAt, d.ChosenSet = decisionPending, 0, time.Time{}, nil
++			return nil, false
++		}
+ 	}
+ 	c := *d
+ 	return &c, true
+@@ -360,7 +367,7 @@ func (s *DecisionStore) Undelivered() []*Decision {
+ 	defer s.mu.Unlock()
+ 	var out []*Decision
+ 	for _, d := range s.list {
+-		if d.State != decisionPending && d.State != decisionVoided && !d.Delivered {
++		if d.State != decisionPending && d.State != decisionVoided && (!d.Delivered || d.Tracking != nil && !d.Tracking.Finished) {
+ 			c := *d
+ 			out = append(out, &c)
+ 		}
+@@ -623,6 +630,17 @@ func (e *Engine) SendDecisionCard(req DecisionRequest) (string, error) {
+ 		d.Deadline = d.CreatedAt.Add(time.Duration(mins) * time.Minute)
+ 	}
+ 
++	if req.source != "" {
++		key := "source:" + req.source
++		if _, busy := e.decisionInflight.LoadOrStore(key, true); busy {
++			return "", nil
++		}
++		defer e.decisionInflight.Delete(key)
++		if e.decisions.hasDecisionSource(e.name, req.source) {
++			return "", nil
++		}
++		d.Tracking = &DecisionTracking{Source: req.source}
++	}
+ 	return e.postDecision(d)
+ }
+ 
+@@ -642,7 +660,7 @@ func (e *Engine) postDecision(d *Decision) (string, error) {
+ 	if err := e.waitOutgoing(p); err != nil {
+ 		return "", err
+ 	}
+-	msgID, err := idSender.SendCardID(e.ctx, replyCtx, e.renderCardForPlatform(p, buildDecisionCard(d)))
++	msgID, err := idSender.SendCardID(e.ctx, replyCtx, e.renderCardForPlatform(p, e.decisionView(d)))
+ 	if err != nil {
+ 		return "", err
+ 	}
+@@ -680,13 +698,13 @@ func (e *Engine) handleDecisionTap(args string) *Card {
+ 	}
+ 	if d, ok := e.decisions.Resolve(f[0], idx, decisionAnswered); ok {
+ 		e.wakeDecisions() // delivery runs in the loop so it is retried if the session is not ready
+-		return buildDecisionCard(d)
++		return e.decisionCallback(d)
+ 	}
+ 	if d := e.decisions.Get(f[0]); d != nil {
+ 		if d.State == decisionVoided {
+ 			return &Card{Toast: decisionVoidToast}
+ 		}
+-		return buildDecisionCard(d) // already answered or expired: show how it ended
++		return e.decisionCallback(d) // already answered or expired: show how it ended
+ 	}
+ 	cardActionDropped("decision", f[0], "unknown_decision")
+ 	return nil
+@@ -742,7 +760,7 @@ func (e *Engine) handleDecisionForm(args string) *Card {
+ 	sort.Ints(picks)
+ 	if d, ok := e.decisions.ResolveSet(id, picks, decisionAnswered); ok {
+ 		e.wakeDecisions()
+-		return buildDecisionCard(d)
++		return e.decisionCallback(d)
+ 	}
+ 	d := e.decisions.Get(id)
+ 	if d == nil {
+@@ -755,7 +773,7 @@ func (e *Engine) handleDecisionForm(args string) *Card {
+ 	case decisionVoided:
+ 		return &Card{Toast: decisionVoidToast}
+ 	}
+-	return buildDecisionCard(d)
++	return e.decisionCallback(d)
+ }
+ 
+ // handleChecklistSubmit takes the ticked rows of a checklist; an empty submit
+@@ -766,7 +784,7 @@ func (e *Engine) handleChecklistSubmit(d *Decision, values map[string]any) *Card
+ 		return &Card{Toast: decisionVoidToast}
+ 	case decisionPending:
+ 	default:
+-		return buildDecisionCard(d)
++		return e.decisionCallback(d)
+ 	}
+ 	var picks []int
+ 	for i := range d.Options {
+@@ -806,7 +824,7 @@ func (e *Engine) handleDecisionAll(args string) *Card {
+ 	case d.State == decisionVoided:
+ 		return &Card{Toast: decisionVoidToast}
+ 	}
+-	return buildDecisionCard(d)
++	return e.decisionCallback(d)
+ }
+ 
+ func (e *Engine) decisionLoop() {
+@@ -850,6 +868,9 @@ func (e *Engine) expireDecisions() {
+ 		if _, busy := e.decisionInflight.LoadOrStore(d.ID, true); busy {
+ 			continue
+ 		}
++		if e.trackedDecision(d) {
++			continue
++		}
+ 		// A turn can run for minutes, so deliver off the loop. The decision is
+ 		// marked delivered before the turn starts (at most once across restarts)
+ 		// and unmarked again if the session could not take it.
+@@ -877,7 +898,7 @@ func (e *Engine) patchDecisionCard(d *Decision) error {
+ 	if !ok {
+ 		return fmt.Errorf("platform %s: %w", p.Name(), ErrNotSupported)
+ 	}
+-	if err := patcher.PatchCard(e.ctx, d.MessageID, d.SessionKey, e.renderCardForPlatform(p, buildDecisionCard(d))); err != nil {
++	if err := patcher.PatchCard(e.ctx, d.MessageID, d.SessionKey, e.renderCardForPlatform(p, e.decisionView(d))); err != nil {
+ 		slog.Warn("decision: card update failed", "id", d.ID, "error", err)
+ 		return err
+ 	}
+diff --git a/core/decision_tracking.go b/core/decision_tracking.go
+new file mode 100644
+index 00000000..a0fefc4a
+--- /dev/null
++++ b/core/decision_tracking.go
+@@ -0,0 +1,181 @@
++package core
++
++import (
++	"context"
++	"log/slog"
++)
++
++// DecisionTracker handles a card whose result belongs to a durable operation,
++// independently of any foreground chat turn. Only SubmitDecision may mutate
++// the remote system. The receipt and source are opaque to the engine.
++type DecisionTracker interface {
++	LegacyDecisionSource(Decision) string
++	SubmitDecision(context.Context, Decision) (receipt string, status MsgKey)
++	DecisionStatus(context.Context, Decision) MsgKey
++}
++
++// DecisionTracking is replaced as a unit under the store lock. Delivered is
++// set before submission, so even an older binary cannot replay the action.
++type DecisionTracking struct {
++	Source   string `json:"source"`
++	Receipt  string `json:"receipt,omitempty"`
++	Status   MsgKey `json:"status,omitempty"`
++	Shown    MsgKey `json:"shown,omitempty"`
++	Finished bool   `json:"finished,omitempty"`
++}
++
++func (s *DecisionStore) hasDecisionSource(project, source string) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	for _, d := range s.list {
++		if d.Project == project && d.Tracking != nil && d.Tracking.Source == source {
++			return true
++		}
++	}
++	return false
++}
++
++// Compare against the exact snapshot. A missed disk write before submission
++// must not be followed by a business call. After submission a crash without
++// a receipt leaves an explicit verification request, never an automatic retry.
++func (s *DecisionStore) checkpoint(d *Decision, next DecisionTracking) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	stored := s.find(d.ID)
++	if stored == nil || stored.Tracking != d.Tracking || stored.Delivered != d.Delivered || stored.State != decisionAnswered {
++		return false
++	}
++	stored.Tracking = &next
++	stored.Delivered = true
++	if err := s.saveLocked(); err != nil {
++		stored.Tracking, stored.Delivered = d.Tracking, d.Delivered
++		slog.Error("decision: checkpoint failed", "id", d.ID, "error", err)
++		return false
++	}
++	*d = *stored
++	return true
++}
++
++func (e *Engine) trackedDecision(d *Decision) bool {
++	tracker, ok := e.agent.(DecisionTracker)
++	var source string
++	if d.Tracking == nil {
++		if !ok || d.State != decisionAnswered {
++			return false
++		}
++		source = tracker.LegacyDecisionSource(*d)
++		if source == "" {
++			return false
++		}
++	}
++	done, admitted := e.trackWork(false)
++	if !admitted {
++		e.decisionInflight.Delete(d.ID)
++		return true
++	}
++	go func() {
++		defer done()
++		defer e.decisionInflight.Delete(d.ID)
++		if !ok || d.SessionKey == "" || d.MessageID == "" {
++			slog.Error("decision: tracking target unavailable", "id", d.ID)
++			return
++		}
++		e.advanceDecision(tracker, d, source)
++	}()
++	return true
++}
++
++func (e *Engine) advanceDecision(tracker DecisionTracker, d *Decision, source string) {
++	var next DecisionTracking
++	if d.Tracking != nil {
++		next = *d.Tracking
++	} else {
++		next.Source = source
++	}
++	if !d.Delivered {
++		next.Status = MsgDecisionUnconfirmed
++		if !e.decisions.checkpoint(d, next) {
++			return
++		}
++		next.Receipt, next.Status = tracker.SubmitDecision(e.ctx, *d)
++		if !e.decisions.checkpoint(d, next) {
++			return
++		}
++	}
++	if next.Status == MsgDecisionAccepted && next.Shown == "" {
++		if e.showDecisionStatus(d, next) {
++			next = *d.Tracking
++		}
++	}
++	if next.Receipt != "" && !terminalDecisionStatus(next.Status) {
++		status := tracker.DecisionStatus(e.ctx, *d)
++		if status == "" {
++			return
++		}
++		if status != next.Status {
++			next.Status = status
++			if !e.decisions.checkpoint(d, next) {
++				return
++			}
++		}
++	}
++	if next.Shown != next.Status {
++		e.showDecisionStatus(d, next)
++	}
++}
++
++func terminalDecisionStatus(status MsgKey) bool {
++	switch status {
++	case MsgDecisionCompleted, MsgDecisionCancelled, MsgDecisionFailed, MsgDecisionRejected, MsgDecisionStale:
++		return true
++	}
++	return false
++}
++
++// Retrying a failed or interrupted PatchCard always addresses the same
++// immutable message. Never send a second message or replay the decision.
++func (e *Engine) showDecisionStatus(d *Decision, next DecisionTracking) bool {
++	if err := e.patchDecisionCard(d); err != nil {
++		slog.Warn("decision: status update pending", "id", d.ID)
++		return false
++	}
++	next.Shown = next.Status
++	next.Finished = terminalDecisionStatus(next.Status) || next.Receipt == ""
++	return e.decisions.checkpoint(d, next)
++}
++
++// A late callback response must never overwrite a newer status patch.
++func (e *Engine) decisionCallback(d *Decision) *Card {
++	if d.Tracking == nil || d.State != decisionAnswered {
++		return buildDecisionCard(d)
++	}
++	status := d.Tracking.Status
++	if status == "" {
++		status = MsgDecisionSubmitting
++	}
++	return &Card{Toast: e.i18n.T(status)}
++}
++
++func (e *Engine) decisionView(d *Decision) *Card {
++	if d.Tracking == nil || d.State != decisionAnswered {
++		return buildDecisionCard(d)
++	}
++	status := d.Tracking.Status
++	if status == "" {
++		status = MsgDecisionSubmitting
++	}
++	color := "blue"
++	switch status {
++	case MsgDecisionCompleted:
++		color = "green"
++	case MsgDecisionFailed, MsgDecisionRejected:
++		color = "red"
++	case MsgDecisionUnconfirmed, MsgDecisionStale, MsgDecisionUnknown:
++		color = "orange"
++	case MsgDecisionCancelled:
++		color = "grey"
++	}
++	card := NewCard().Title(e.i18n.T(status), color).Markdown("**" + d.Question + "**").Markdown("→ " + d.ChosenLabel()).Build()
++	card.Shared = true
++	return card
++}
+diff --git a/core/decision_tracking_test.go b/core/decision_tracking_test.go
+new file mode 100644
+index 00000000..5b825cce
+--- /dev/null
++++ b/core/decision_tracking_test.go
+@@ -0,0 +1,115 @@
++package core
++
++import (
++	"context"
++	"errors"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++)
++
++type receiptAgent struct {
++	stubAgent
++	submits atomic.Int32
++}
++
++func (a *receiptAgent) LegacyDecisionSource(Decision) string { return "" }
++func (a *receiptAgent) SubmitDecision(context.Context, Decision) (string, MsgKey) {
++	a.submits.Add(1)
++	return "receipt", MsgDecisionAccepted
++}
++func (a *receiptAgent) DecisionStatus(context.Context, Decision) MsgKey { return MsgDecisionCompleted }
++
++type unreliableDecisionPlatform struct {
++	decisionPlatform
++	attempts atomic.Int32
++}
++
++func (p *unreliableDecisionPlatform) PatchCard(ctx context.Context, id, key string, c *Card) error {
++	if c.Header.Title == "Item completed" && p.attempts.Add(1) == 1 {
++		return errors.New("temporary outage")
++	}
++	return p.decisionPlatform.PatchCard(ctx, id, key, c)
++}
++
++func TestTrackedDecisionRestartRetriesOnlyOriginalPatch(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		dir := t.TempDir()
++		a := &receiptAgent{}
++		p := &unreliableDecisionPlatform{}
++		p.n = "test"
++		start := func() *Engine {
++			ds, err := NewDecisionStore(dir)
++			if err != nil {
++				t.Fatal(err)
++			}
++			e := NewEngine("example", a, []Platform{p}, filepath.Join(dir, "sessions.json"), LangEnglish)
++			e.SetDecisionStore(ds, 12)
++			synctest.Wait()
++			return e
++		}
++		e := start()
++		req := DecisionRequest{SessionKey: decKey, Question: "Proceed?", Options: []string{"Yes", "No"}, NoDefault: true, source: "fixture"}
++		id, err := e.SendDecisionCard(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		req.SessionKey = "test:other:user"
++		if _, err := e.SendDecisionCard(req); err != nil || len(p.idCards) != 1 {
++			t.Fatal("duplicate card in another session")
++		}
++		e.handleCardNav(decisionActionValue(id, 1), decKey)
++		synctest.Wait()
++		if p.attempts.Load() != 1 || a.submits.Load() != 1 {
++			t.Fatal("expected one failed terminal patch")
++		}
++		if err := e.Stop(); err != nil {
++			t.Fatal(err)
++		}
++		e = start()
++		defer e.Stop()
++		time.Sleep(time.Minute)
++		synctest.Wait()
++		if p.attempts.Load() != 2 || a.submits.Load() != 1 || p.patchedCard("om_test").Header.Title != "Item completed" {
++			t.Fatal("did not retry only the original patch")
++		}
++	})
++}
++
++func TestTrackedDecisionWriteFailureAndUnconfirmedRestart(t *testing.T) {
++	a := &receiptAgent{}
++	p := &decisionPlatform{}
++	p.n = "test"
++	e := NewEngine("example", a, []Platform{p}, "", LangEnglish)
++	defer e.Stop()
++	ds, err := NewDecisionStore(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	e.decisions = ds
++	d := &Decision{ID: "one", State: decisionAnswered, MessageID: "om_test", SessionKey: decKey, Project: "example", Tracking: &DecisionTracking{Source: "fixture"}, ResolvedAt: time.Now()}
++	if err := ds.Add(d); err != nil {
++		t.Fatal(err)
++	}
++	path := ds.path
++	ds.path = filepath.Join(t.TempDir(), "missing", "store")
++	e.advanceDecision(a, ds.Get("one"), "")
++	if a.submits.Load() != 0 {
++		t.Fatal("mutation after failed intent write")
++	}
++	ds.path = path
++	if !ds.checkpoint(ds.Get("one"), DecisionTracking{Source: "fixture", Status: MsgDecisionUnconfirmed}) {
++		t.Fatal("intent not saved")
++	}
++	ds, err = NewDecisionStore(filepath.Dir(filepath.Dir(path)))
++	if err != nil {
++		t.Fatal(err)
++	}
++	e.decisions = ds
++	e.advanceDecision(a, ds.Get("one"), "")
++	if a.submits.Load() != 0 || p.patchedCard("om_test").Header.Title != e.i18n.T(MsgDecisionUnconfirmed) {
++		t.Fatal("ambiguous submit replayed or hidden")
++	}
++}
+diff --git a/core/engine.go b/core/engine.go
+index 4c997881..6918ff8e 100644
+--- a/core/engine.go
++++ b/core/engine.go
+@@ -12999,6 +12999,15 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
+ 		return e.handleSecretSubmit(args, sessionKey)
+ 	}
+ 
++	if prefix == "act" && (cmd == "/decision" || cmd == "/decision-form" || cmd == "/decision-all") && e.decisions != nil {
++		fields := strings.Fields(args)
++		if len(fields) == 0 {
++			return nil
++		}
++		if d := e.decisions.Get(fields[0]); d != nil && (d.Project != e.name || d.SessionKey != sessionKey || sessionKey == "") {
++			return nil
++		}
++	}
+ 	if prefix == "act" && cmd == "/decision-form" {
+ 		return e.handleDecisionForm(args)
+ 	}
+diff --git a/core/i18n.go b/core/i18n.go
+index 1090fac6..58e0507c 100644
+--- a/core/i18n.go
++++ b/core/i18n.go
+@@ -261,6 +261,16 @@ const (
+ 	MsgResumeItemTask            MsgKey = "resume_item_task"
+ 	MsgResumeItemSep             MsgKey = "resume_item_sep"
+ 	MsgResumeTooOld              MsgKey = "resume_too_old"
++	MsgDecisionSubmitting        MsgKey = "decision_submitting"
++	MsgDecisionAccepted          MsgKey = "decision_accepted"
++	MsgDecisionRunning           MsgKey = "decision_running"
++	MsgDecisionUnknown           MsgKey = "decision_unknown"
++	MsgDecisionUnconfirmed       MsgKey = "decision_unconfirmed"
++	MsgDecisionCompleted         MsgKey = "decision_completed"
++	MsgDecisionCancelled         MsgKey = "decision_cancelled"
++	MsgDecisionFailed            MsgKey = "decision_failed"
++	MsgDecisionRejected          MsgKey = "decision_rejected"
++	MsgDecisionStale             MsgKey = "decision_stale"
+ 	MsgAskSentAsCards            MsgKey = "ask_sent_as_cards"
+ 	MsgAskCardsNotSent           MsgKey = "ask_cards_not_sent"
+ 	MsgTriageSeeCards            MsgKey = "triage_see_cards"
+@@ -892,6 +902,17 @@ var messages = map[MsgKey]map[Language]string{
+ 	MsgResumeItemTask:    {LangEnglish: "background task \"%s\"", LangChinese: "后台任务「%s」", LangTraditionalChinese: "背景任務「%s」", LangJapanese: "バックグラウンドタスク「%s」", LangSpanish: "la tarea en segundo plano «%s»"},
+ 	MsgResumeItemSep:     {LangEnglish: "; ", LangChinese: "；", LangTraditionalChinese: "；", LangJapanese: "、", LangSpanish: "; "},
+ 	MsgResumeTooOld:      {LangEnglish: "The task from %s was interrupted. Tell me if you want me to pick it up again.", LangChinese: "上次 %s 的任务被中断，需要的话说一声我再继续。", LangTraditionalChinese: "上次 %s 的任務被中斷，需要的話說一聲我再繼續。", LangJapanese: "%s のタスクは中断されました。必要なら声をかけてください。続きをやります。", LangSpanish: "La tarea de las %s se interrumpió. Si quieres que la retome, dímelo."},
++
++	MsgDecisionSubmitting:  {LangEnglish: "Submitting choice…", LangChinese: "正在提交选择…", LangTraditionalChinese: "正在提交選擇…", LangJapanese: "選択を送信中…", LangSpanish: "Enviando la selección…"},
++	MsgDecisionAccepted:    {LangEnglish: "Choice accepted. Tracking the item.", LangChinese: "已受理，正在跟踪事项", LangTraditionalChinese: "已受理，正在追蹤事項", LangJapanese: "受け付けました。進捗を確認中です。", LangSpanish: "Selección aceptada. Siguiendo la tarea."},
++	MsgDecisionRunning:     {LangEnglish: "Still in progress. Tracking continues.", LangChinese: "事项仍在进行，继续跟踪", LangTraditionalChinese: "事項仍在進行，繼續追蹤", LangJapanese: "進行中です。確認を続けます。", LangSpanish: "La tarea sigue en curso. Seguimiento activo."},
++	MsgDecisionUnknown:     {LangEnglish: "Status unverified. Checking again.", LangChinese: "状态待核验，将继续查询", LangTraditionalChinese: "狀態待核實，將繼續查詢", LangJapanese: "状態は未確認です。再確認します。", LangSpanish: "Estado sin verificar. Se volverá a consultar."},
++	MsgDecisionUnconfirmed: {LangEnglish: "Submission unverified. Check before retrying.", LangChinese: "提交结果待核验，请勿重复操作", LangTraditionalChinese: "提交結果待核實，請勿重複操作", LangJapanese: "送信結果は未確認です。再送しないでください。", LangSpanish: "Envío sin confirmar. No repitas la operación."},
++	MsgDecisionCompleted:   {LangEnglish: "Item completed", LangChinese: "事项已完成", LangTraditionalChinese: "事項已完成", LangJapanese: "完了しました", LangSpanish: "Tarea completada"},
++	MsgDecisionCancelled:   {LangEnglish: "Item cancelled", LangChinese: "事项已取消", LangTraditionalChinese: "事項已取消", LangJapanese: "キャンセルされました", LangSpanish: "Tarea cancelada"},
++	MsgDecisionFailed:      {LangEnglish: "Item failed", LangChinese: "事项执行失败", LangTraditionalChinese: "事項執行失敗", LangJapanese: "実行に失敗しました", LangSpanish: "La tarea falló"},
++	MsgDecisionRejected:    {LangEnglish: "Submission failed", LangChinese: "提交失败", LangTraditionalChinese: "提交失敗", LangJapanese: "送信に失敗しました", LangSpanish: "Error de envío"},
++	MsgDecisionStale:       {LangEnglish: "Item changed. Verify this choice manually.", LangChinese: "事项已变更，本次选择待核验", LangTraditionalChinese: "事項已變更，本次選擇待核實", LangJapanese: "項目が変更されました。選択を確認してください。", LangSpanish: "La tarea cambió. Verifica la selección."},
+ 	MsgAskSentAsCards: {
+ 		LangEnglish:            "Choice cards were sent; the user's pick will arrive as a new message. End this turn or carry on with other work for now.",
+ 		LangChinese:            "已发选择卡片，用户点选后会作为新消息到达；先结束本轮或继续别的事。",
+diff --git a/core/message.go b/core/message.go
+index c1965e81..75e001e1 100644
+--- a/core/message.go
++++ b/core/message.go
+@@ -511,10 +511,11 @@ type ModelSwitch struct {
+ 
+ // UserQuestion represents a structured question from AskUserQuestion.
+ type UserQuestion struct {
+-	Question    string               `json:"question"`
+-	Header      string               `json:"header"`
+-	Options     []UserQuestionOption `json:"options"`
+-	MultiSelect bool                 `json:"multiSelect"`
++	DecisionSource string               `json:"-"` // agent-owned identity, never derived from button text
++	Question       string               `json:"question"`
++	Header         string               `json:"header"`
++	Options        []UserQuestionOption `json:"options"`
++	MultiSelect    bool                 `json:"multiSelect"`
+ }
+ 
+ // UserQuestionOption is one choice in a UserQuestion.

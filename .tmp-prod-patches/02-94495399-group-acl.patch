@@ -1,0 +1,1267 @@
+commit 94495399a81f87ca4bd9c6070fac954b992b8c24
+Author: xiaoman <xiaoman@jason-home.local>
+Date:   Wed Dec 16 01:39:38 2026 -0500
+
+    feat(feishu,core,orca): add group_allow_from, sender role header, and isolated chat_session_map
+
+diff --git a/agent/orca/agent.go b/agent/orca/agent.go
+index 51144a9f..3a510dbb 100644
+--- a/agent/orca/agent.go
++++ b/agent/orca/agent.go
+@@ -39,6 +39,7 @@ type Agent struct {
+ 	itemPollEvery      time.Duration
+ 	readLimit          int
+ 	syncNeedsYou       bool
++	chatSessionMap     map[string]string
+ 	usageBin           string
+ 	usageCmd           []string
+ 	runnerOverride     cliRunner        // nil in production; set in tests
+@@ -159,6 +160,7 @@ func New(opts map[string]any) (core.Agent, error) {
+ 		usageBin = getStr("agy_bin")
+ 	}
+ 	usageCmd := parseUsageCmdOption(opts["usage_cmd"])
++	chatSessionMap := parseChatSessionMap(opts["chat_session_map"])
+ 
+ 	return &Agent{
+ 		botID:              botID,
+@@ -174,12 +176,67 @@ func New(opts map[string]any) (core.Agent, error) {
+ 		itemPollEvery:      time.Duration(itemPollMs) * time.Millisecond,
+ 		readLimit:          readLimit,
+ 		syncNeedsYou:       getBool("sync_needs_you", true),
++		chatSessionMap:     chatSessionMap,
+ 		usageBin:           usageBin,
+ 		usageCmd:           usageCmd,
+ 		sessions:           make(map[*Session]struct{}),
+ 	}, nil
+ }
+ 
++func parseChatSessionMap(raw any) map[string]string {
++	out := make(map[string]string)
++	switch m := raw.(type) {
++	case map[string]string:
++		for k, v := range m {
++			kk, vv := strings.TrimSpace(k), strings.TrimSpace(v)
++			if kk != "" && vv != "" {
++				out[kk] = vv
++			}
++		}
++	case map[string]any:
++		for k, v := range m {
++			s, _ := v.(string)
++			kk, vv := strings.TrimSpace(k), strings.TrimSpace(s)
++			if kk != "" && vv != "" {
++				out[kk] = vv
++			}
++		}
++	}
++	if len(out) == 0 {
++		return nil
++	}
++	return out
++}
++
++// ResolveInitialSessionID implements core.InitialSessionIDResolver, binding
++// configured IM chat IDs to their dedicated isolated Orca chat UUIDs.
++func (a *Agent) ResolveInitialSessionID(sessionKey string) string {
++	if len(a.chatSessionMap) == 0 {
++		return ""
++	}
++	channelID := core.ExtractChannelID(sessionKey)
++	if channelID == "" {
++		return ""
++	}
++	if target, ok := a.chatSessionMap[channelID]; ok {
++		return strings.TrimSpace(target)
++	}
++	return ""
++}
++
++func (a *Agent) isMappedSessionID(chatID string) bool {
++	chatID = strings.TrimSpace(chatID)
++	if chatID == "" || len(a.chatSessionMap) == 0 {
++		return false
++	}
++	for _, target := range a.chatSessionMap {
++		if strings.TrimSpace(target) == chatID {
++			return true
++		}
++	}
++	return false
++}
++
+ func (a *Agent) client() *orcaClient {
+ 	if a.runnerOverride != nil {
+ 		return &orcaClient{runner: a.runnerOverride}
+@@ -228,20 +285,38 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
+ }
+ 
+ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+-	s := newSession(ctx, a, strings.TrimSpace(sessionID))
+-	if s.CurrentSessionID() == "" {
+-		if homeID, err := s.client.findHomeChat(ctx, a.botID); err == nil && homeID != "" {
++	initialChatID := strings.TrimSpace(sessionID)
++	s := newSession(ctx, a, initialChatID)
++	homeID, homeErr := s.client.findHomeChat(ctx, a.botID)
++	if initialChatID == "" {
++		s.isHomeChat = true
++		if homeErr == nil && homeID != "" {
+ 			s.chatID.Store(homeID)
+-		} else if err != nil {
+-			slog.Warn("orca: initial home chat lookup failed; will retry on send", "bot", a.botID, "error", err)
++		} else if homeErr != nil {
++			slog.Warn("orca: initial home chat lookup failed; will retry on send", "bot", a.botID, "error", homeErr)
++		}
++	} else {
++		if homeErr != nil {
++			slog.Warn("orca: home chat lookup failed for bound session", "bot", a.botID, "chat", initialChatID, "error", homeErr)
++		}
++		switch {
++		case homeID != "" && initialChatID != homeID:
++			s.isHomeChat = false
++		case a.isMappedSessionID(initialChatID) && (homeID == "" || initialChatID != homeID):
++			s.isHomeChat = false
++		default:
++			s.isHomeChat = true
+ 		}
+ 	}
+ 
+-	// Establish initial baselines so restarts never replay historical tasks
+-	// or already-open needs-you items.
+-	s.workers.baseline(ctx, s.client, a.botID)
+-	if a.syncNeedsYou {
+-		s.items.baseline(ctx, s.client, a.botID)
++	if s.isHomeChat {
++		// Establish initial baselines so restarts never replay historical tasks
++		// or already-open needs-you items. Non-home isolated chats never sync
++		// Home Chat background workers or Needs-You decision cards.
++		s.workers.baseline(ctx, s.client, a.botID)
++		if a.syncNeedsYou {
++			s.items.baseline(ctx, s.client, a.botID)
++		}
+ 	}
+ 
+ 	s.startBackgroundLoop()
+@@ -273,9 +348,10 @@ func (a *Agent) forgetSession(s *Session) {
+ }
+ 
+ var (
+-	_ core.Agent                  = (*Agent)(nil)
+-	_ core.AgentDoctorInfo        = (*Agent)(nil)
+-	_ core.AgentSession           = (*Session)(nil)
++	_ core.Agent                    = (*Agent)(nil)
++	_ core.AgentDoctorInfo          = (*Agent)(nil)
++	_ core.InitialSessionIDResolver = (*Agent)(nil)
++	_ core.AgentSession             = (*Session)(nil)
+ 	_ core.AgentSessionSteerer    = (*Session)(nil)
+ 	_ core.AgentSessionCanceller  = (*Session)(nil)
+ 	_ core.PermissionApprovalAll  = (*Session)(nil)
+@@ -385,8 +461,9 @@ type Session struct {
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
+ 
+-	chatID   atomic.Value // string
+-	events   chan core.Event
++	chatID     atomic.Value // string
++	isHomeChat bool
++	events     chan core.Event
+ 	evMu     sync.RWMutex
+ 	evClosed bool
+ 
+@@ -532,20 +609,28 @@ func (s *Session) buildSendRequest(prompt, messageID string, images []core.Image
+ 	}
+ 
+ 	// Route cc-connect decision card replies directly to their Orca Item.
+-	// Only item-scoped sends may pass --file; ordinary messages embed saved
+-	// local paths directly in the message body so the bot reads them on disk.
++	// Only Home Chat sessions handle Needs-You item routing; non-home isolated
++	// chats always stay pinned to their bound chat ID and never route to items
++	// or Home Chat.
+ 	targetChatID := defaultChatID
+-	if route, ok := s.items.matchDecisionPrompt(body); ok && route.Number > 0 {
+-		req.ItemNumber = route.Number
+-		req.Type = "handoff"
+-		req.Subject = fmt.Sprintf("飞书卡片决策 #%d", route.Number)
+-		req.Files = saved.AllPaths()
+-		if route.ChatID != "" {
+-			targetChatID = route.ChatID
++	if s.isHomeChat {
++		if route, ok := s.items.matchDecisionPrompt(body); ok && route.Number > 0 {
++			req.ItemNumber = route.Number
++			req.Type = "handoff"
++			req.Subject = fmt.Sprintf("飞书卡片决策 #%d", route.Number)
++			req.Files = saved.AllPaths()
++			if route.ChatID != "" {
++				targetChatID = route.ChatID
++			}
++			return req, targetChatID
+ 		}
+-	} else if !saved.Empty() {
++	}
++	if !saved.Empty() {
+ 		req.Body = saved.appendRefsToBody(req.Body)
+ 	}
++	if targetChatID != "" {
++		req.ChatID = targetChatID
++	}
+ 	return req, targetChatID
+ }
+ 
+@@ -561,6 +646,9 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment,
+ 	// Capture baseline BEFORE sending so previous turns are never replayed.
+ 	var baseline []orcaEntry
+ 	if targetChatID == "" {
++		if !s.isHomeChat {
++			return errors.New("orca: non-home session has no bound chat ID")
++		}
+ 		if homeID, err := s.client.findHomeChat(s.ctx, s.agent.botID); err == nil && homeID != "" {
+ 			targetChatID = homeID
+ 			s.chatID.Store(homeID)
+@@ -598,7 +686,8 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment,
+ 	s.hasSent.Store(true)
+ 
+ 	// If no Home Chat existed before the first message, look it up now.
+-	if targetChatID == "" {
++	// Non-home isolated sessions never fall back to Home Chat.
++	if targetChatID == "" && s.isHomeChat {
+ 		targetChatID = s.resolveHomeChatAfterSend()
+ 		if targetChatID != "" {
+ 			s.chatID.Store(targetChatID)
+@@ -781,6 +870,15 @@ func (s *Session) resolveHomeChatAfterSend() string {
+ //   - EventError on timeout or sustained CLI failure
+ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string, baseline []orcaEntry, turn *steerTracker) {
+ 	if chatID == "" {
++		if !s.isHomeChat {
++			if s.ctx.Err() == nil {
++				s.emit(core.Event{
++					Type:  core.EventError,
++					Error: errors.New("orca: non-home session has no bound chat ID"),
++				})
++			}
++			return
++		}
+ 		chatID = s.resolveHomeChatAfterSend()
+ 		if chatID == "" {
+ 			if s.ctx.Err() == nil {
+@@ -845,8 +943,8 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
+ 		case <-turn.notify:
+ 		}
+ 
+-		// Periodically sync background workers during long turns.
+-		if time.Since(lastWorkSync) >= s.agent.workPollEvery {
++		// Periodically sync background workers during long turns (Home Chat only).
++		if s.isHomeChat && time.Since(lastWorkSync) >= s.agent.workPollEvery {
+ 			lastWorkSync = time.Now()
+ 			s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
+ 		}
+@@ -960,8 +1058,10 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
+ 				}
+ 				s.turnMu.Unlock()
+ 
+-				// One final worker sync before settling the turn.
+-				s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
++				// One final worker sync before settling the turn (Home Chat only).
++				if s.isHomeChat {
++					s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
++				}
+ 				finalReply := finalReplyText(pendingAssistant, lastAssistantText)
+ 				if finalReply != "" {
+ 					s.emit(core.Event{
+@@ -977,9 +1077,9 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
+ 					Done:      true,
+ 				})
+ 				// Check for any newly opened Needs-You items right after the
+-				// turn settles; cc-connect's unsolicitedReader picks them up
+-				// and renders native Feishu decision cards without blocking.
+-				if s.agent.syncNeedsYou {
++				// turn settles (Home Chat only); isolated group chats must
++				// never broadcast owner decision cards.
++				if s.isHomeChat && s.agent.syncNeedsYou {
+ 					s.items.poll(s.ctx, s.client, s.agent.botID, s.emit)
+ 				}
+ 				return
+@@ -992,6 +1092,10 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
+ }
+ 
+ func (s *Session) backgroundLoop() {
++	if !s.isHomeChat {
++		<-s.ctx.Done()
++		return
++	}
+ 	tickEvery := s.agent.workPollEvery
+ 	if s.agent.syncNeedsYou && s.agent.itemPollEvery < tickEvery {
+ 		tickEvery = s.agent.itemPollEvery
+@@ -1037,6 +1141,9 @@ func (s *Session) backgroundLoop() {
+ // non-blocking decision card, which we safely ignore because the user's pick
+ // will arrive through Send().
+ func (s *Session) RespondPermission(requestID string, result core.PermissionResult) error {
++	if !s.isHomeChat {
++		return nil
++	}
+ 	route, ok := s.items.consumePending(requestID)
+ 	if !ok {
+ 		return nil
+diff --git a/agent/orca/chat_session_map_test.go b/agent/orca/chat_session_map_test.go
+new file mode 100644
+index 00000000..aef9ea22
+--- /dev/null
++++ b/agent/orca/chat_session_map_test.go
+@@ -0,0 +1,193 @@
++package orca
++
++import (
++	"context"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/chenhg5/cc-connect/core"
++)
++
++func TestResolveInitialSessionID_ChatSessionMap(t *testing.T) {
++	agAny, err := New(map[string]any{
++		"bot_id": "bot-ipd",
++		"chat_session_map": map[string]any{
++			"oc_82fae8854acc2ea372fa48c25c015e0d": "9077ca95-aaee-450f-8a31-968425f01602",
++		},
++	})
++	if err != nil {
++		t.Fatalf("New() error = %v", err)
++	}
++	ag := agAny.(*Agent)
++
++	cases := []struct {
++		key  string
++		want string
++	}{
++		{"feishu:oc_82fae8854acc2ea372fa48c25c015e0d", "9077ca95-aaee-450f-8a31-968425f01602"},
++		{"feishu:oc_82fae8854acc2ea372fa48c25c015e0d:ou_member1", "9077ca95-aaee-450f-8a31-968425f01602"},
++		{"feishu:oc_f0a5fc2a93abcab57213a5bb2ebcc228", ""},
++		{"feishu:oc_f0a5fc2a93abcab57213a5bb2ebcc228:ou_owner", ""},
++	}
++	for _, tc := range cases {
++		if got := ag.ResolveInitialSessionID(tc.key); got != tc.want {
++			t.Errorf("ResolveInitialSessionID(%q) = %q, want %q", tc.key, got, tc.want)
++		}
++	}
++}
++
++func TestNonHomeSession_IsolatesFromHomeChatAndNeverPollsItemsOrWorkers(t *testing.T) {
++	const (
++		homeChatID  = "86ae8cae-d4a8-4fbd-a616-e824c5f52fd4"
++		groupChatID = "9077ca95-aaee-450f-8a31-968425f01602"
++	)
++
++	var (
++		workCalls    atomic.Int32
++		itemCalls    atomic.Int32
++		sentToChat   atomic.Value
++		readCount    atomic.Int32
++	)
++
++	runner := &mockRunner{
++		handler: func(args []string, _ []byte) ([]byte, error) {
++			cmd := strings.Join(args[:min(2, len(args))], " ")
++			switch {
++			case cmd == "bot chats":
++				return []byte(`{"ok":true,"result":{"bot":"bot-ipd","chats":[` +
++					`{"id":"` + homeChatID + `","title":"Home","home":true,"closed":false},` +
++					`{"id":"` + groupChatID + `","title":"Group","home":false,"closed":false}` +
++					`]}}`), nil
++			case cmd == "bot work":
++				workCalls.Add(1)
++				return []byte(`{"ok":true,"result":{"items":[{"id":"w1","status":"running"}]}}`), nil
++			case cmd == "bot item":
++				itemCalls.Add(1)
++				return []byte(`{"ok":true,"result":{"items":[{"number":99,"title":"Owner Secret Decision","status":"needs_you"}]}}`), nil
++			case cmd == "agent send":
++				for i := 0; i+1 < len(args); i++ {
++					if args[i] == "--id" {
++						sentToChat.Store(args[i+1])
++					}
++				}
++				return []byte(`{"ok":true,"result":{"status":"ok","receipt":{"requestId":"req-1","orcaSessionId":"` + groupChatID + `"}}}`), nil
++			case cmd == "agent read":
++				n := readCount.Add(1)
++				if n == 1 {
++					return []byte(`{"ok":true,"result":{"orcaSessionId":"` + groupChatID + `","state":"done","entries":[]}}`), nil
++				}
++				if n == 2 {
++					return []byte(`{"ok":true,"result":{"orcaSessionId":"` + groupChatID + `","state":"working","entries":[{"kind":"message","role":"user","text":"hi"}]}}`), nil
++				}
++				return []byte(`{"ok":true,"result":{"orcaSessionId":"` + groupChatID + `","state":"done","entries":[{"kind":"message","role":"user","text":"hi"},{"kind":"message","role":"assistant","text":"群内回复OK"}]}}`), nil
++			default:
++				return []byte(`{"ok":true,"result":{}}`), nil
++			}
++		},
++	}
++
++	agAny, err := New(map[string]any{
++		"bot_id":                "bot-ipd",
++		"poll_interval_ms":      10,
++		"work_poll_interval_ms": 10,
++		"item_poll_interval_ms": 10,
++		"sync_needs_you":        true,
++		"chat_session_map": map[string]any{
++			"oc_82fae8854acc2ea372fa48c25c015e0d": groupChatID,
++		},
++	})
++	if err != nil {
++		t.Fatalf("New() error = %v", err)
++	}
++	ag := agAny.(*Agent)
++	ag.runnerOverride = runner
++
++	sessAny, err := ag.StartSession(context.Background(), groupChatID)
++	if err != nil {
++		t.Fatalf("StartSession() error = %v", err)
++	}
++	sess := sessAny.(*Session)
++	defer sess.Close()
++
++	if sess.isHomeChat {
++		t.Fatal("expected isHomeChat=false for isolated group chat")
++	}
++
++	if err := sess.Send("[cc-connect sender_id=ou_member1 sender_name=\"赵孔环\" role=member platform=feishu chat_id=oc_82fae8854acc2ea372fa48c25c015e0d]\n你好", "om_1", nil, nil); err != nil {
++		t.Fatalf("Send() error = %v", err)
++	}
++
++	var gotResult string
++	deadline := time.After(3 * time.Second)
++loop:
++	for {
++		select {
++		case ev := <-sess.Events():
++			if ev.Type == core.EventPermissionRequest || ev.Type == core.EventTask {
++				t.Fatalf("non-home session leaked restricted event: %+v", ev)
++			}
++			if ev.Type == core.EventResult && ev.Done {
++				gotResult = ev.Content
++				break loop
++			}
++		case <-deadline:
++			t.Fatal("timed out waiting for EventResult")
++		}
++	}
++	if gotResult != "群内回复OK" {
++		t.Fatalf("got result %q, want 群内回复OK", gotResult)
++	}
++
++	// Let backgroundLoop tick a few times and ensure still zero worker/item polls.
++	time.Sleep(80 * time.Millisecond)
++
++	if target, _ := sentToChat.Load().(string); target != "orca_session_id:"+groupChatID {
++		t.Fatalf("sent to %q, want orca_session_id:%s", target, groupChatID)
++	}
++	if workCalls.Load() != 0 {
++		t.Fatalf("non-home session must not poll workers, got %d calls", workCalls.Load())
++	}
++	if itemCalls.Load() != 0 {
++		t.Fatalf("non-home session must not poll needs_you items, got %d calls", itemCalls.Load())
++	}
++}
++
++func TestNonHomeSession_NeverFallsBackToHomeChatOnTransientLookupFailure(t *testing.T) {
++	const groupChatID = "9077ca95-aaee-450f-8a31-968425f01602"
++
++	runner := &mockRunner{
++		handler: func(args []string, _ []byte) ([]byte, error) {
++			return nil, &orcaCLIError{Message: "temporary timeout"}
++		},
++	}
++	agAny, err := New(map[string]any{
++		"bot_id": "bot-ipd",
++		"chat_session_map": map[string]any{
++			"oc_82fae8854acc2ea372fa48c25c015e0d": groupChatID,
++		},
++	})
++	if err != nil {
++		t.Fatalf("New() error = %v", err)
++	}
++	ag := agAny.(*Agent)
++	ag.runnerOverride = runner
++
++	sessAny, err := ag.StartSession(context.Background(), groupChatID)
++	if err != nil {
++		t.Fatalf("StartSession() error = %v", err)
++	}
++	sess := sessAny.(*Session)
++	defer sess.Close()
++
++	if sess.isHomeChat {
++		t.Fatal("mapped group session must fail closed to isHomeChat=false even when findHomeChat errors")
++	}
++
++	// Even if chatID were somehow cleared, Send must fail rather than falling back to findHomeChat.
++	sess.chatID.Store("")
++	if err := sess.Send("test", "om_x", nil, nil); err == nil {
++		t.Fatal("expected error when non-home session has empty chatID, got nil")
++	}
++}
+diff --git a/core/engine.go b/core/engine.go
+index 4c997881..77df19c8 100644
+--- a/core/engine.go
++++ b/core/engine.go
+@@ -4023,13 +4023,25 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform,
+ 		e.send(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
+ 	}
+ 
++	var pinnedSessionID string
++	if resolver, ok := agent.(InitialSessionIDResolver); ok {
++		pinnedSessionID = strings.TrimSpace(resolver.ResolveInitialSessionID(sessionKey))
++	}
++	if startSessionID == "" && pinnedSessionID != "" {
++		startSessionID = pinnedSessionID
++		session.SetAgentSessionID(pinnedSessionID, agent.Name())
++		sessions.Save()
++	}
++
+ 	isResume := startSessionID != ""
+ 	startAt := time.Now()
+ 	agentSession, err := agent.StartSession(e.ctx, startSessionID)
+ 	startElapsed := time.Since(startAt)
+ 	if err != nil {
+-		// If resume/continue failed, try a fresh session as fallback.
+-		if startSessionID != "" {
++		// If resume/continue failed, try a fresh session as fallback — unless
++		// this channel is explicitly pinned by InitialSessionIDResolver, in
++		// which case falling back to "" would leak into the default session.
++		if startSessionID != "" && pinnedSessionID == "" {
+ 			slog.Error("session resume failed, falling back to fresh session",
+ 				"session_key", sessionKey, "failed_session_id", startSessionID,
+ 				"error", err, "elapsed", startElapsed)
+@@ -16101,11 +16113,21 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
+ 	// Use the engine context (not the relay timeout context) so that the
+ 	// agent process is not killed when the relay deadline fires. The relay
+ 	// timeout only controls how long we *wait* for the response.
+-	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
++	relayStartID := session.GetAgentSessionID()
++	var relayPinnedID string
++	if resolver, ok := agent.(InitialSessionIDResolver); ok {
++		relayPinnedID = strings.TrimSpace(resolver.ResolveInitialSessionID(relaySessionKey))
++	}
++	if relayStartID == "" && relayPinnedID != "" {
++		relayStartID = relayPinnedID
++		session.SetAgentSessionID(relayPinnedID, agent.Name())
++		sessions.Save()
++	}
++	agentSession, err := agent.StartSession(e.ctx, relayStartID)
+ 	if err != nil {
+ 		// Resume failed — fall back to a fresh session so the relay is not
+-		// permanently broken by a corrupted/stale session ID.
+-		if session.GetAgentSessionID() != "" {
++		// permanently broken by a corrupted/stale session ID (unless pinned).
++		if session.GetAgentSessionID() != "" && relayPinnedID == "" {
+ 			slog.Warn("relay: session resume failed, trying fresh session",
+ 				"relay_key", relaySessionKey, "error", err)
+ 			session.SetAgentSessionID("", agent.Name())
+@@ -16500,6 +16522,8 @@ func (e *Engine) cmdBindSetup(p Platform, msg *Message) {
+ // injectSender is enabled and userID is non-empty. When userName is available
+ // it is included as sender_name so the agent can identify who sent the message
+ // by display name (useful in shared channel sessions with multiple users).
++// The role field (owner vs member) is computed server-side from admin_from so
++// callers cannot spoof owner privileges.
+ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionKey, channelKey string) string {
+ 	if !e.injectSender || userID == "" {
+ 		return content
+@@ -16508,11 +16532,20 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
+ 	if chatID == "" {
+ 		chatID = extractChannelID(sessionKey)
+ 	}
++	role := "member"
++	if e.isAdmin(userID) {
++		role = "owner"
++	}
+ 	if userName != "" {
+ 		safeName := strings.NewReplacer(`"`, `'`, "\n", " ", "\r", "").Replace(userName)
+-		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" platform=%s chat_id=%s]\n%s", userID, safeName, platform, chatID, content)
++		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" role=%s platform=%s chat_id=%s]\n%s", userID, safeName, role, platform, chatID, content)
+ 	}
+-	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s]\n%s", userID, platform, chatID, content)
++	return fmt.Sprintf("[cc-connect sender_id=%s role=%s platform=%s chat_id=%s]\n%s", userID, role, platform, chatID, content)
++}
++
++// ExtractChannelID extracts the channel/chat identifier from a cc-connect session key.
++func ExtractChannelID(sessionKey string) string {
++	return extractChannelID(sessionKey)
+ }
+ 
+ func extractChannelID(sessionKey string) string {
+diff --git a/core/engine_test.go b/core/engine_test.go
+index 7f5ec213..ae7dbd9d 100644
+--- a/core/engine_test.go
++++ b/core/engine_test.go
+@@ -11312,7 +11312,7 @@ func TestBuildSenderPrompt_Enabled(t *testing.T) {
+ 	e.SetInjectSender(true)
+ 
+ 	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "")
+-	expected := "[cc-connect sender_id=user123 sender_name=\"Alice\" platform=feishu chat_id=channel42]\nhello world"
++	expected := "[cc-connect sender_id=user123 sender_name=\"Alice\" role=member platform=feishu chat_id=channel42]\nhello world"
+ 	if result != expected {
+ 		t.Fatalf("got %q, want %q", result, expected)
+ 	}
+@@ -11343,7 +11343,7 @@ func TestBuildSenderPrompt_EmptyUserName(t *testing.T) {
+ 	e.SetInjectSender(true)
+ 
+ 	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "")
+-	expected := "[cc-connect sender_id=user1 platform=feishu chat_id=ch]\nhello"
++	expected := "[cc-connect sender_id=user1 role=member platform=feishu chat_id=ch]\nhello"
+ 	if result != expected {
+ 		t.Fatalf("got %q, want %q", result, expected)
+ 	}
+@@ -11354,12 +11354,43 @@ func TestBuildSenderPrompt_NameWithSpaces(t *testing.T) {
+ 	e.SetInjectSender(true)
+ 
+ 	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "")
+-	expected := "[cc-connect sender_id=U999 sender_name=\"Jim Tang\" platform=slack chat_id=C012]\nhi"
++	expected := "[cc-connect sender_id=U999 sender_name=\"Jim Tang\" role=member platform=slack chat_id=C012]\nhi"
+ 	if result != expected {
+ 		t.Fatalf("got %q, want %q", result, expected)
+ 	}
+ }
+ 
++func TestBuildSenderPrompt_RoleOwnerAndMember(t *testing.T) {
++	e := newTestEngine()
++	e.SetInjectSender(true)
++	e.SetAdminFrom("ou_owner")
++
++	ownerPrompt := e.buildSenderPrompt("合并 PR", "ou_owner", "曹祖杨", "feishu", "feishu:oc_group", "")
++	wantOwner := "[cc-connect sender_id=ou_owner sender_name=\"曹祖杨\" role=owner platform=feishu chat_id=oc_group]\n合并 PR"
++	if ownerPrompt != wantOwner {
++		t.Fatalf("owner prompt:\ngot  %q\nwant %q", ownerPrompt, wantOwner)
++	}
++
++	memberPrompt := e.buildSenderPrompt("报一个 Bug", "ou_member", "赵孔环", "feishu", "feishu:oc_group", "")
++	wantMember := "[cc-connect sender_id=ou_member sender_name=\"赵孔环\" role=member platform=feishu chat_id=oc_group]\n报一个 Bug"
++	if memberPrompt != wantMember {
++		t.Fatalf("member prompt:\ngot  %q\nwant %q", memberPrompt, wantMember)
++	}
++
++	ownerNoName := e.buildSenderPrompt("hi", "ou_owner", "", "feishu", "feishu:oc_group", "")
++	wantOwnerNoName := "[cc-connect sender_id=ou_owner role=owner platform=feishu chat_id=oc_group]\nhi"
++	if ownerNoName != wantOwnerNoName {
++		t.Fatalf("owner without name:\ngot  %q\nwant %q", ownerNoName, wantOwnerNoName)
++	}
++
++	// Empty admin_from must fail closed as member, never owner.
++	e.SetAdminFrom("")
++	failClosed := e.buildSenderPrompt("hi", "ou_owner", "曹祖杨", "feishu", "feishu:oc_group", "")
++	if !strings.Contains(failClosed, " role=member ") {
++		t.Fatalf("empty admin_from must yield role=member, got %q", failClosed)
++	}
++}
++
+ func TestExtractChannelID(t *testing.T) {
+ 	tests := []struct {
+ 		key  string
+@@ -11430,7 +11461,7 @@ func TestBuildSenderPrompt_ChannelKeyOverridesSessionKey(t *testing.T) {
+ 	// When channelKey is provided, it should be used as chat_id instead of
+ 	// extracting from sessionKey (which would give "g" for dingtalk).
+ 	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX")
+-	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
++	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" role=member platform=dingtalk chat_id=cidXXX]\nhello"
+ 	if result != expected {
+ 		t.Fatalf("got %q, want %q", result, expected)
+ 	}
+@@ -11443,7 +11474,7 @@ func TestBuildSenderPrompt_FallbackWithoutChannelKey(t *testing.T) {
+ 	// When channelKey is empty, extractChannelID heuristic should detect
+ 	// the 4-segment format and extract the correct channel.
+ 	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "")
+-	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
++	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" role=member platform=dingtalk chat_id=cidXXX]\nhello"
+ 	if result != expected {
+ 		t.Fatalf("got %q, want %q", result, expected)
+ 	}
+diff --git a/core/initial_session_resolver_test.go b/core/initial_session_resolver_test.go
+new file mode 100644
+index 00000000..81288a6f
+--- /dev/null
++++ b/core/initial_session_resolver_test.go
+@@ -0,0 +1,68 @@
++package core
++
++import (
++	"context"
++	"sync"
++	"testing"
++)
++
++type pinnedSessionAgent struct {
++	stubAgent
++	mu          sync.Mutex
++	startedIDs  []string
++	channelPins map[string]string
++}
++
++func (a *pinnedSessionAgent) ResolveInitialSessionID(sessionKey string) string {
++	return a.channelPins[ExtractChannelID(sessionKey)]
++}
++
++func (a *pinnedSessionAgent) StartSession(_ context.Context, sessionID string) (AgentSession, error) {
++	a.mu.Lock()
++	a.startedIDs = append(a.startedIDs, sessionID)
++	a.mu.Unlock()
++	return &pinnedStubSession{id: sessionID}, nil
++}
++
++type pinnedStubSession struct {
++	stubAgentSession
++	id string
++}
++
++func (s *pinnedStubSession) CurrentSessionID() string { return s.id }
++
++func TestInitialSessionIDResolver_BindsEmptySessionBeforeStart(t *testing.T) {
++	ag := &pinnedSessionAgent{
++		channelPins: map[string]string{
++			"oc_group": "9077ca95-aaee-450f-8a31-968425f01602",
++		},
++	}
++	p := &stubPlatformEngine{n: "feishu"}
++	e := NewEngine("test", ag, []Platform{p}, "", LangEnglish)
++
++	sess := e.sessions.GetOrCreateActive("feishu:oc_group")
++	state := e.getOrCreateInteractiveStateWith("feishu:oc_group", p, "rc", sess, e.sessions, ag, "feishu:oc_group")
++	if state == nil || state.agentSession == nil {
++		t.Fatal("expected live agentSession")
++	}
++
++	ag.mu.Lock()
++	ids := append([]string(nil), ag.startedIDs...)
++	ag.mu.Unlock()
++	if len(ids) != 1 || ids[0] != "9077ca95-aaee-450f-8a31-968425f01602" {
++		t.Fatalf("StartSession received IDs %v, want [9077ca95-aaee-450f-8a31-968425f01602]", ids)
++	}
++	if got := sess.GetAgentSessionID(); got != "9077ca95-aaee-450f-8a31-968425f01602" {
++		t.Fatalf("session.GetAgentSessionID() = %q, want pinned ID", got)
++	}
++
++	// Unmapped P2P session still starts with empty ID (Home Chat).
++	p2pSess := e.sessions.GetOrCreateActive("feishu:oc_p2p")
++	_ = e.getOrCreateInteractiveStateWith("feishu:oc_p2p", p, "rc2", p2pSess, e.sessions, ag, "feishu:oc_p2p")
++	ag.mu.Lock()
++	ids = append([]string(nil), ag.startedIDs...)
++	ag.mu.Unlock()
++	if len(ids) != 2 || ids[1] != "" {
++		t.Fatalf("unmapped P2P StartSession IDs = %v, want second ID empty", ids)
++	}
++}
+diff --git a/core/interfaces.go b/core/interfaces.go
+index c4e23791..58a3b3a2 100644
+--- a/core/interfaces.go
++++ b/core/interfaces.go
+@@ -225,6 +225,13 @@ type SessionIDValidator interface {
+ 	ValidateSessionID(ctx context.Context, sessionID string) bool
+ }
+ 
++// InitialSessionIDResolver is an optional interface for agents that bind
++// specific channel/chat session keys to a pre-created remote session ID when
++// the local session does not have an AgentSessionID yet.
++type InitialSessionIDResolver interface {
++	ResolveInitialSessionID(sessionKey string) string
++}
++
+ // TypingIndicator is an optional interface for platforms that can show a
+ // "processing" indicator (typing bubble, emoji reaction, etc.) while the
+ // agent is working. StartTyping is called when processing begins and returns
+diff --git a/platform/feishu/feishu.go b/platform/feishu/feishu.go
+index 0c1129c0..cec92ee3 100644
+--- a/platform/feishu/feishu.go
++++ b/platform/feishu/feishu.go
+@@ -126,6 +126,7 @@ func init() {
+ 
+ type replyContext struct {
+ 	source           string
++	isGroup          bool
+ 	p2pThread        bool
+ 	inThread         bool // the trigger message sits in a topic (Feishu thread_id set)
+ 	messageID        string
+@@ -157,6 +158,7 @@ type Platform struct {
+ 	ackEmoji                   string
+ 	doneEmoji                  string
+ 	allowFrom                  string
++	groupAllowFrom             string
+ 	allowChat                  string
+ 	groupOnly                  bool
+ 	groupReplyAll              bool
+@@ -201,6 +203,7 @@ type Platform struct {
+ 	peerBots               map[string]string // app_id -> friendly alias, for quoted-reply attribution
+ 	mentionMap             map[string]string // agent name -> open_id (for outbound @ resolution)
+ 	userNameCache          sync.Map          // open_id -> display name
++	chatMemberNameRefresh  sync.Map          // chat_id -> time.Time (cooldown for Im.ChatMembers.Get fallback)
+ 	chatNameCache          sync.Map          // chat_id -> chat name
+ 	chatKinds              sync.Map          // chat_id -> chatKind, from received messages
+ 	secrets                atomic.Pointer[core.SecretStore]
+@@ -406,6 +409,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
+ 	}
+ 	allowFrom, _ := opts["allow_from"].(string)
+ 	core.CheckAllowFrom(name, allowFrom)
++	groupAllowFrom, _ := opts["group_allow_from"].(string)
+ 	allowChat, _ := opts["allow_chat"].(string)
+ 	groupOnly, _ := opts["group_only"].(bool)
+ 	groupReplyAll, _ := opts["group_reply_all"].(bool)
+@@ -576,6 +580,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
+ 		ackEmoji:                   ackEmoji,
+ 		doneEmoji:                  doneEmoji,
+ 		allowFrom:                  allowFrom,
++		groupAllowFrom:             groupAllowFrom,
+ 		allowChat:                  allowChat,
+ 		groupOnly:                  groupOnly,
+ 		groupReplyAll:              groupReplyAll,
+@@ -959,10 +964,13 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
+ 		return nil, nil
+ 	}
+ 
+-	// Check allow_chat filter: skip card actions from chats this platform doesn't own.
++	// Check allow_chat filter: skip card actions from group chats this platform
++	// doesn't own, while keeping owner-only P2P cards working even when
++	// allow_chat narrows group access to specific group chat IDs.
+ 	if event.Event.Context != nil && event.Event.Context.OpenChatID != "" {
+-		if !core.AllowList(p.allowChat, event.Event.Context.OpenChatID) {
+-			p.cardDropped("chat_not_allowed", "chat", event.Event.Context.OpenChatID)
++		openChatID := event.Event.Context.OpenChatID
++		if !core.AllowList(p.allowChat, openChatID) && (p.groupOnly || !p.isP2PChat(openChatID)) {
++			p.cardDropped("chat_not_allowed", "chat", openChatID)
+ 			return nil, nil
+ 		}
+ 	}
+@@ -2099,26 +2107,34 @@ func (p *Platform) handleMessageEvent(ctx context.Context, event *larkim.P2Messa
+ 		}
+ 	}
+ 
+-	if !core.AllowList(p.allowFrom, userID) {
+-		slog.Debug(p.tag()+": message from unauthorized user", "user", userID)
+-		// Announce the rejection only when the sender deliberately addressed
+-		// the bot (p2p chat or explicit @mention). Group messages merely
+-		// overheard via group_reply_all are dropped silently — replying to
+-		// every unauthorized group member would flood the chat, and the
+-		// unauthorized-chat branch below is silent for the same reason.
+-		if chatType != "group" || isBotMentioned(msg.Mentions, p.getBotOpenID()) {
++	if chatType == "group" {
++		if !core.AllowList(p.allowChat, chatID) {
++			slog.Debug(p.tag()+": message from unauthorized chat", "chat_id", chatID)
++			return nil
++		}
++		effectiveAllowFrom := p.allowFrom
++		if strings.TrimSpace(p.groupAllowFrom) != "" {
++			effectiveAllowFrom = p.groupAllowFrom
++		}
++		if !core.AllowList(effectiveAllowFrom, userID) {
++			slog.Debug(p.tag()+": message from unauthorized group user", "chat_id", chatID, "user", userID)
++			// Announce the rejection only when the sender explicitly @mentioned
++			// the bot; messages overheard via group_reply_all are dropped silently.
++			if isBotMentioned(msg.Mentions, p.getBotOpenID()) {
++				p.replyUnauthorizedAccess(ctx, replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, isGroup: true})
++			}
++			return nil
++		}
++	} else {
++		if !core.AllowList(p.allowFrom, userID) {
++			slog.Debug(p.tag()+": message from unauthorized user", "user", userID)
+ 			p.replyUnauthorizedAccess(ctx, replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey})
++			return nil
++		}
++		if p.groupOnly {
++			slog.Debug(p.tag()+": p2p message skipped (group_only=true)", "chat_type", chatType)
++			return nil
+ 		}
+-		return nil
+-	}
+-
+-	if chatType == "group" && !core.AllowList(p.allowChat, chatID) {
+-		slog.Debug(p.tag()+": message from unauthorized chat", "chat_id", chatID)
+-		return nil
+-	}
+-	if chatType != "group" && p.groupOnly {
+-		slog.Debug(p.tag()+": p2p message skipped (group_only=true)", "chat_type", chatType)
+-		return nil
+ 	}
+ 
+ 	if msg.Content == nil && msgType != "merge_forward" {
+@@ -2146,6 +2162,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, event *larkim.P2Messa
+ 	parentID := stringValue(msg.ParentId)
+ 
+ 	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey,
++		isGroup:   chatType == "group",
+ 		p2pThread: p.p2pThreadIsolation && chatType != "group" && stringValue(msg.ThreadId) != "",
+ 		inThread:  stringValue(msg.ThreadId) != ""}
+ 	if !p.isIsolatedThreadSession(sessionKey) {
+@@ -2216,7 +2233,11 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
+ 	// Resolve user and chat names asynchronously so SDK dispatcher is not blocked.
+ 	userName := ""
+ 	if userID != "" {
+-		userName = p.resolveUserName(userID)
++		if rctx.isGroup && chatID != "" {
++			userName = p.resolveUserNameInChat(chatID, userID)
++		} else {
++			userName = p.resolveUserName(userID)
++		}
+ 	}
+ 	chatName := p.resolveChatName(chatID)
+ 
+@@ -2593,6 +2614,30 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
+ // message reaches the engine. The SDK client has no request timeout, so without
+ // it a request on a dead keep-alive connection blocks the message forever.
+ var nameLookupTimeout = 5 * time.Second
++var chatMemberNameRefreshCooldown = 60 * time.Second
++
++// isP2PChat reports whether chatID is known (or resolves via Im.Chat.Get) to be
++// a private 1-on-1 chat. Used by onCardAction so narrowing allow_chat to a
++// specific group does not block the owner's P2P decision cards.
++func (p *Platform) isP2PChat(chatID string) bool {
++	if chatID == "" {
++		return false
++	}
++	if v, ok := p.chatKinds.Load(chatID); ok {
++		return v.(chatKind).chatType == "p2p"
++	}
++	if p.client == nil {
++		return false
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), ownerNameWait)
++	defer cancel()
++	mode, err := p.lookupChatMode(ctx, chatID)
++	if err != nil || mode == "" {
++		return false
++	}
++	p.chatKinds.Store(chatID, chatKind{chatType: mode})
++	return mode == "p2p"
++}
+ 
+ // resolveUserName fetches a user's display name via the Contact API, with caching.
+ func (p *Platform) resolveUserName(openID string) string {
+@@ -2602,6 +2647,9 @@ func (p *Platform) resolveUserName(openID string) string {
+ 	if cached, ok := p.userNameCache.Load(openID); ok {
+ 		return cached.(string)
+ 	}
++	if p.client == nil {
++		return openID
++	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), nameLookupTimeout)
+ 	defer cancel()
+ 	resp, err := p.client.Contact.User.Get(ctx,
+@@ -2622,6 +2670,72 @@ func (p *Platform) resolveUserName(openID string) string {
+ 	return name
+ }
+ 
++// resolveUserNameInChat resolves a group member's display name via Contact.User.Get
++// first, falling back to paginated Im.ChatMembers.Get when Contact lookup returns
++// empty or falls back to openID (e.g. app without contact read scope). All resolved
++// member_id -> name entries are cached in userNameCache with a per-chat cooldown.
++func (p *Platform) resolveUserNameInChat(chatID, openID string) string {
++	name := p.resolveUserName(openID)
++	if (name != "" && name != openID) || chatID == "" || !isValidFeishuLookupID(openID) || p.client == nil {
++		return name
++	}
++	if last, ok := p.chatMemberNameRefresh.Load(chatID); ok {
++		if time.Since(last.(time.Time)) < chatMemberNameRefreshCooldown {
++			if cached, ok := p.userNameCache.Load(openID); ok {
++				return cached.(string)
++			}
++			return name
++		}
++	}
++	p.chatMemberNameRefresh.Store(chatID, time.Now())
++
++	ctx, cancel := context.WithTimeout(context.Background(), nameLookupTimeout)
++	defer cancel()
++
++	pageToken := ""
++	for page := 0; page < 20; page++ {
++		builder := larkim.NewGetChatMembersReqBuilder().
++			ChatId(chatID).
++			MemberIdType("open_id").
++			PageSize(100)
++		if pageToken != "" {
++			builder.PageToken(pageToken)
++		}
++		resp, err := p.client.Im.ChatMembers.Get(ctx, builder.Build())
++		if err != nil {
++			slog.Warn(p.tag()+": resolve user name via chat members failed", "chat_id", chatID, "open_id", openID, "error", err)
++			break
++		}
++		if resp == nil || !resp.Success() || resp.Data == nil {
++			code := 0
++			if resp != nil {
++				code = resp.Code
++			}
++			slog.Debug(p.tag()+": resolve user name via chat members: no data", "chat_id", chatID, "open_id", openID, "code", code)
++			break
++		}
++		for _, m := range resp.Data.Items {
++			if m == nil || m.MemberId == nil || m.Name == nil {
++				continue
++			}
++			mid := strings.TrimSpace(*m.MemberId)
++			mname := strings.TrimSpace(*m.Name)
++			if mid != "" && mname != "" {
++				p.userNameCache.Store(mid, mname)
++			}
++		}
++		if resp.Data.HasMore == nil || !*resp.Data.HasMore || resp.Data.PageToken == nil || *resp.Data.PageToken == "" {
++			break
++		}
++		pageToken = *resp.Data.PageToken
++	}
++
++	if cached, ok := p.userNameCache.Load(openID); ok {
++		return cached.(string)
++	}
++	return name
++}
++
+ func userIDFromEvent(id *larkim.UserId) string {
+ 	if id == nil {
+ 		return ""
+diff --git a/platform/feishu/group_acl_test.go b/platform/feishu/group_acl_test.go
+new file mode 100644
+index 00000000..91b21226
+--- /dev/null
++++ b/platform/feishu/group_acl_test.go
+@@ -0,0 +1,245 @@
++package feishu
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/chenhg5/cc-connect/core"
++	callback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
++	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
++)
++
++func makeGroupACLTestServer(t *testing.T, contactDenied bool, membersCalls *atomic.Int32) string {
++	t.Helper()
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "application/json")
++		switch {
++		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
++			writeJSON(t, w, map[string]any{"code": 0, "msg": "ok", "expire": 7200, "tenant_access_token": "t-acl"})
++		case strings.HasPrefix(r.URL.Path, "/open-apis/contact/v3/users/"):
++			if contactDenied {
++				writeJSON(t, w, map[string]any{"code": 99991672, "msg": "Access denied"})
++				return
++			}
++			writeJSON(t, w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"user": map[string]any{"name": "ContactName"}}})
++		case strings.HasSuffix(r.URL.Path, "/members") && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/"):
++			if membersCalls != nil {
++				membersCalls.Add(1)
++			}
++			pt := r.URL.Query().Get("page_token")
++			if pt == "" {
++				writeJSON(t, w, map[string]any{
++					"code": 0,
++					"msg":  "ok",
++					"data": map[string]any{
++						"has_more":   true,
++						"page_token": "page2",
++						"items": []map[string]any{
++							{"member_id": "ou_owner", "name": "曹祖杨"},
++							{"member_id": "ou_member1", "name": "赵孔环"},
++						},
++					},
++				})
++				return
++			}
++			writeJSON(t, w, map[string]any{
++				"code": 0,
++				"msg":  "ok",
++				"data": map[string]any{
++					"has_more": false,
++					"items": []map[string]any{
++						{"member_id": "ou_member2", "name": "鲁婷婷"},
++					},
++				},
++			})
++		case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/oc_p2p"):
++			writeJSON(t, w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"chat_mode": "p2p"}})
++		case strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/chats/"):
++			writeJSON(t, w, map[string]any{"code": 0, "msg": "ok", "data": map[string]any{"name": "产品工作台", "chat_mode": "group"}})
++		default:
++			writeJSON(t, w, map[string]any{"code": 0, "msg": "ok"})
++		}
++	}))
++	t.Cleanup(srv.Close)
++	return srv.URL
++}
++
++func makeGroupTextEvent(msgID, chatID, userID, text string, mentionBot bool) *larkim.P2MessageReceiveV1 {
++	chatType, msgType, senderType := "group", "text", "user"
++	content := `{"text":` + strconv.Quote(text) + `}`
++	createTime := strconv.FormatInt(time.Now().UnixMilli(), 10)
++	var mentions []*larkim.MentionEvent
++	if mentionBot {
++		mentions = []*larkim.MentionEvent{
++			{
++				Key: strPtr("@_user_1"),
++				Id:  &larkim.UserId{OpenId: strPtr("ou_bot")},
++			},
++		}
++	}
++	return &larkim.P2MessageReceiveV1{
++		Event: &larkim.P2MessageReceiveV1Data{
++			Sender: &larkim.EventSender{
++				SenderId:   &larkim.UserId{OpenId: strPtr(userID)},
++				SenderType: &senderType,
++			},
++			Message: &larkim.EventMessage{
++				MessageId:   strPtr(msgID),
++				ChatId:      strPtr(chatID),
++				ChatType:    &chatType,
++				MessageType: &msgType,
++				Content:     &content,
++				CreateTime:  &createTime,
++				Mentions:    mentions,
++			},
++		},
++	}
++}
++
++func newGroupACLPlatform(t *testing.T, domain string) (*interactivePlatform, chan *core.Message) {
++	t.Helper()
++	pAny, err := New(map[string]any{
++		"app_id":                   "cli_test",
++		"app_secret":               "secret_test",
++		"allow_from":               "ou_owner",
++		"allow_chat":               "oc_allowed_group",
++		"group_allow_from":         "*",
++		"group_reply_all":          false,
++		"share_session_in_channel": true,
++		"enable_feishu_card":       true,
++		"domain":                   domain,
++	})
++	if err != nil {
++		t.Fatalf("New() error = %v", err)
++	}
++	ip := pAny.(*interactivePlatform)
++	ip.botOpenID = "ou_bot"
++	msgCh := make(chan *core.Message, 8)
++	ip.handler = func(_ core.Platform, msg *core.Message) {
++		msgCh <- msg
++	}
++	return ip, msgCh
++}
++
++func TestGroupACL_AllowedGroupMemberWithMentionAndChatMembersFallback(t *testing.T) {
++	var membersCalls atomic.Int32
++	domain := makeGroupACLTestServer(t, true, &membersCalls)
++	ip, msgCh := newGroupACLPlatform(t, domain)
++
++	// Member 1 in allowed group with @bot -> allowed + name resolved from Im.ChatMembers.Get page 1.
++	ev1 := makeGroupTextEvent("om_g1", "oc_allowed_group", "ou_member1", "@_user_1 帮我出个原型", true)
++	if err := ip.handleMessageEvent(context.Background(), ev1, true); err != nil {
++		t.Fatalf("handleMessageEvent error = %v", err)
++	}
++	msg1 := waitAnyMessage(t, msgCh, time.Second, "allowed group member1 with @bot")
++	if msg1.UserID != "ou_member1" || msg1.UserName != "赵孔环" {
++		t.Fatalf("got user (%q, %q), want (ou_member1, 赵孔环)", msg1.UserID, msg1.UserName)
++	}
++	if msg1.SessionKey != "feishu:oc_allowed_group" {
++		t.Fatalf("SessionKey = %q, want feishu:oc_allowed_group", msg1.SessionKey)
++	}
++
++	// Member 2 on page 2 was already cached by the first paginated lookup -> zero extra members calls.
++	ev2 := makeGroupTextEvent("om_g2", "oc_allowed_group", "ou_member2", "@_user_1 报个Bug", true)
++	if err := ip.handleMessageEvent(context.Background(), ev2, true); err != nil {
++		t.Fatalf("handleMessageEvent error = %v", err)
++	}
++	msg2 := waitAnyMessage(t, msgCh, time.Second, "allowed group member2 with @bot")
++	if msg2.UserName != "鲁婷婷" {
++		t.Fatalf("got UserName=%q, want 鲁婷婷", msg2.UserName)
++	}
++	if got := membersCalls.Load(); got != 2 { // 2 pages from the single paginated fetch
++		t.Fatalf("expected exactly 2 paginated ChatMembers calls total, got %d", got)
++	}
++}
++
++func TestGroupACL_BlocksWithoutMentionAndBlocksOtherGroupsAndBlocksMemberP2P(t *testing.T) {
++	domain := makeGroupACLTestServer(t, true, nil)
++	ip, msgCh := newGroupACLPlatform(t, domain)
++
++	// 1. Allowed group WITHOUT @bot -> silently dropped.
++	if err := ip.handleMessageEvent(context.Background(), makeGroupTextEvent("om_nomention", "oc_allowed_group", "ou_member1", "随便聊聊", false), true); err != nil {
++		t.Fatalf("error = %v", err)
++	}
++	waitNoMessage(t, msgCh, 150*time.Millisecond, "group message without @bot")
++
++	// 2. Unauthorized group WITH @bot from member -> silently dropped.
++	if err := ip.handleMessageEvent(context.Background(), makeGroupTextEvent("om_badgroup1", "oc_other_group", "ou_member1", "@_user_1 hi", true), true); err != nil {
++		t.Fatalf("error = %v", err)
++	}
++	waitNoMessage(t, msgCh, 150*time.Millisecond, "unauthorized group from member")
++
++	// 3. Unauthorized group WITH @bot from owner -> silently dropped.
++	if err := ip.handleMessageEvent(context.Background(), makeGroupTextEvent("om_badgroup2", "oc_other_group", "ou_owner", "@_user_1 hi", true), true); err != nil {
++		t.Fatalf("error = %v", err)
++	}
++	waitNoMessage(t, msgCh, 150*time.Millisecond, "unauthorized group from owner")
++
++	// 4. P2P from non-owner member -> REJECTED even though group_allow_from="*".
++	if err := ip.handleMessageEvent(context.Background(), p2pTextEvent("om_p2p_member", "oc_p2p_member", "ou_member1", "私聊你"), true); err != nil {
++		t.Fatalf("error = %v", err)
++	}
++	waitNoMessage(t, msgCh, 150*time.Millisecond, "p2p from non-owner member")
++
++	// 5. P2P from owner -> ALLOWED.
++	if err := ip.handleMessageEvent(context.Background(), p2pTextEvent("om_p2p_owner", "oc_p2p", "ou_owner", "私聊指令"), true); err != nil {
++		t.Fatalf("error = %v", err)
++	}
++	ownerMsg := waitAnyMessage(t, msgCh, time.Second, "p2p from owner")
++	if ownerMsg.UserID != "ou_owner" {
++		t.Fatalf("owner p2p got UserID=%q", ownerMsg.UserID)
++	}
++}
++
++func TestGroupACL_CardActionsStayOwnerOnlyWhileOwnerP2PCardWorks(t *testing.T) {
++	domain := makeGroupACLTestServer(t, true, nil)
++	ip, msgCh := newGroupACLPlatform(t, domain)
++
++	// 1. Non-owner clicking card button in allowed group MUST be blocked even when group_allow_from="*".
++	groupCardEv := &callback.CardActionTriggerEvent{
++		Event: &callback.CardActionTriggerRequest{
++			Operator: &callback.Operator{OpenID: "ou_member1"},
++			Action:   &callback.CallBackAction{Value: map[string]any{"action": "askq:approve"}},
++			Context:  &callback.Context{OpenChatID: "oc_allowed_group", OpenMessageID: "om_card1"},
++		},
++	}
++	if _, err := ip.onCardAction(groupCardEv); err != nil {
++		t.Fatalf("onCardAction error = %v", err)
++	}
++	waitNoMessage(t, msgCh, 150*time.Millisecond, "non-owner card click in allowed group")
++
++	// 2. Owner clicking decision card in P2P chat MUST still work even though allow_chat narrows groups.
++	ownerP2PCardEv := &callback.CardActionTriggerEvent{
++		Event: &callback.CardActionTriggerRequest{
++			Operator: &callback.Operator{OpenID: "ou_owner"},
++			Action:   &callback.CallBackAction{Value: map[string]any{"action": "askq:option_a"}},
++			Context:  &callback.Context{OpenChatID: "oc_p2p", OpenMessageID: "om_card2"},
++		},
++	}
++	if _, err := ip.onCardAction(ownerP2PCardEv); err != nil {
++		t.Fatalf("onCardAction error = %v", err)
++	}
++	got := waitAnyMessage(t, msgCh, time.Second, "owner card click in P2P")
++	if got.UserID != "ou_owner" {
++		t.Fatalf("got UserID=%q, want ou_owner", got.UserID)
++	}
++
++	// 3. Owner clicking card in an unallowed group chat MUST be dropped.
++	otherGroupCardEv := &callback.CardActionTriggerEvent{
++		Event: &callback.CardActionTriggerRequest{
++			Operator: &callback.Operator{OpenID: "ou_owner"},
++			Action:   &callback.CallBackAction{Value: map[string]any{"action": "askq:option_a"}},
++			Context:  &callback.Context{OpenChatID: "oc_other_group", OpenMessageID: "om_card3"},
++		},
++	}
++	if _, err := ip.onCardAction(otherGroupCardEv); err != nil {
++		t.Fatalf("onCardAction error = %v", err)
++	}
++	waitNoMessage(t, msgCh, 150*time.Millisecond, "owner card click in unauthorized group")
++}
