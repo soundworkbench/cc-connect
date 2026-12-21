@@ -147,7 +147,7 @@ func (wt *workerTracker) RunningCount() int {
 func (wt *workerTracker) baseline(ctx context.Context, client *orcaClient, botID string) {
 	snaps, err := client.listWork(ctx, botID)
 	if err != nil {
-		slog.Debug("orca: worker baseline skipped", "bot", botID, "error", err)
+		slog.Debug("orca: worker baseline skipped")
 		return
 	}
 	wt.mu.Lock()
@@ -163,7 +163,7 @@ func (wt *workerTracker) baseline(ctx context.Context, client *orcaClient, botID
 func (wt *workerTracker) sync(ctx context.Context, client *orcaClient, botID string, emit func(core.Event)) {
 	snaps, err := client.listWork(ctx, botID)
 	if err != nil {
-		slog.Debug("orca: poll workers failed", "bot", botID, "error", err)
+		slog.Debug("orca: poll workers failed")
 		return
 	}
 

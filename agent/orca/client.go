@@ -85,7 +85,10 @@ func (r *execRunner) Run(ctx context.Context, args []string, stdin []byte) ([]by
 		if detail == "" {
 			detail = err.Error()
 		}
-		return nil, fmt.Errorf("orca %s: %s: %w", strings.Join(args[:min(len(args), 3)], " "), detail, err)
+		if runCtx.Err() != nil {
+			return nil, runCtx.Err()
+		}
+		return nil, classifyFailure(detail)
 	}
 	return stdout.Bytes(), nil
 }
@@ -135,7 +138,7 @@ func decodeOrcaResult(raw []byte, dst any) error {
 		return fmt.Errorf("orca: decode response: %w", err)
 	}
 	if env.OK != nil && !*env.OK {
-		return fmt.Errorf("orca: %s", extractOrcaError(env.Error))
+		return classifyFailure(extractOrcaError(env.Error))
 	}
 	payload := env.Result
 	if len(payload) == 0 {
@@ -256,6 +259,38 @@ func (c *orcaClient) readSession(ctx context.Context, sessionID string, limit in
 	return &res, nil
 }
 
+// Never surface raw CLI diagnostics: stderr and JSON errors may echo stdin,
+// arguments or authentication material. Only definite pre-acceptance failures
+// permit a retry. Transport interruptions default to read-only verification.
+var (
+	errOffline     = errors.New("orca: service unavailable before delivery")
+	errUnconfirmed = errors.New("orca: delivery unconfirmed")
+	errRejected    = errors.New("orca: command rejected")
+)
+
+func classifyFailure(detail string) error {
+	text := strings.ToLower(strings.TrimSpace(detail))
+	for _, fragment := range []string{"unauthorized", "forbidden", "permission denied", "invalid argument", "invalid token", "unknown flag", "executable file not found"} {
+		if strings.Contains(text, fragment) {
+			return errRejected
+		}
+	}
+	for _, fragment := range []string{"timeout", "timed out", "deadline", "reset by peer", "broken pipe", "eof", "disconnect"} {
+		if strings.Contains(text, fragment) {
+			return errUnconfirmed
+		}
+	}
+	for _, fragment := range []string{"connection refused", "econnrefused", "no route to host", "network is unreachable", "daemon unreachable", "daemon not running", "service unavailable", "orca offline", "orca is offline", "temporarily unavailable", "daemon restarting"} {
+		if strings.Contains(text, fragment) {
+			return errOffline
+		}
+	}
+	if text == "offline" || text == "unreachable" || text == "connection failed" {
+		return errOffline
+	}
+	return errUnconfirmed
+}
+
 type sendMessageReq struct {
 	BotID      string
 	From       string
@@ -296,8 +331,24 @@ func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error 
 	}
 	args = append(args, "--body-file", "-")
 
-	_, err := c.runner.Run(ctx, args, []byte(req.Body))
-	return err
+	raw, err := c.runner.Run(ctx, args, []byte(req.Body))
+	if err != nil {
+		if errors.Is(err, errOffline) || errors.Is(err, errRejected) || errors.Is(err, errUnconfirmed) {
+			return err
+		}
+		return classifyFailure(err.Error())
+	}
+	// CLI versions can also report a rejection in an envelope with exit 0.
+	if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+		var env orcaEnvelope
+		if json.Unmarshal(raw, &env) != nil {
+			return errUnconfirmed
+		}
+		if env.OK != nil && !*env.OK {
+			return classifyFailure(extractOrcaError(env.Error))
+		}
+	}
+	return nil
 }
 
 // orcaWorkListResult decodes `orca bot work list --bot <id> --json`.

@@ -26,18 +26,19 @@ const (
 // Agent adapts an Orca Bot (accessed via the official `orca` CLI) to
 // cc-connect's unified core.Agent interface.
 type Agent struct {
-	botID          string
-	orcaBin        string
-	orcaHome       string
-	senderID       string
-	dataDir        string
-	pollInterval   time.Duration
-	turnTimeout    time.Duration
-	workPollEvery  time.Duration
-	itemPollEvery  time.Duration
-	readLimit      int
-	syncNeedsYou   bool
-	runnerOverride cliRunner // nil in production; set in tests
+	botID         string
+	orcaBin       string
+	orcaHome      string
+	senderID      string
+	dataDir       string
+	pollInterval  time.Duration
+	turnTimeout   time.Duration
+	workPollEvery time.Duration
+	itemPollEvery time.Duration
+	readLimit     int
+	syncNeedsYou  bool
+	runner        cliRunner
+	queue         *deliveryQueue
 
 	mu       sync.Mutex
 	sessions map[*Session]struct{}
@@ -45,6 +46,10 @@ type Agent struct {
 
 // New constructs an Orca Bot agent from cc-connect options.
 func New(opts map[string]any) (core.Agent, error) {
+	return newAgent(opts, nil)
+}
+
+func newAgent(opts map[string]any, runner cliRunner) (core.Agent, error) {
 	getStr := func(k string) string {
 		v, _ := opts[k].(string)
 		return strings.TrimSpace(v)
@@ -122,7 +127,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		readLimit = defaultReadLimit
 	}
 
-	return &Agent{
+	a := &Agent{
+		runner:        runner,
 		botID:         botID,
 		orcaBin:       orcaBin,
 		orcaHome:      orcaHome,
@@ -135,12 +141,18 @@ func New(opts map[string]any) (core.Agent, error) {
 		readLimit:     readLimit,
 		syncNeedsYou:  getBool("sync_needs_you", true),
 		sessions:      make(map[*Session]struct{}),
-	}, nil
+	}
+	q, err := openQueue(a, getStr("cc_project"), getInt("replay_ttl_sec", defaultReplayTTL), getInt("replay_max_retries", defaultReplayRetries))
+	if err != nil {
+		return nil, err
+	}
+	a.queue = q
+	return a, nil
 }
 
 func (a *Agent) client() *orcaClient {
-	if a.runnerOverride != nil {
-		return &orcaClient{runner: a.runnerOverride}
+	if a.runner != nil {
+		return &orcaClient{runner: a.runner}
 	}
 	return &orcaClient{
 		runner: &execRunner{
@@ -189,9 +201,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	s := newSession(ctx, a, strings.TrimSpace(sessionID))
 	if s.CurrentSessionID() == "" {
 		if homeID, err := s.client.findHomeChat(ctx, a.botID); err == nil && homeID != "" {
+			s.agent.queue.rememberHome(homeID)
 			s.chatID.Store(homeID)
 		} else if err != nil {
-			slog.Warn("orca: initial home chat lookup failed; will retry on send", "bot", a.botID, "error", err)
+			slog.Warn("orca: initial home chat lookup failed; will retry on send")
 		}
 	}
 
@@ -221,6 +234,7 @@ func (a *Agent) Stop() error {
 	for _, s := range list {
 		_ = s.Close()
 	}
+	a.queue.stop()
 	return nil
 }
 
@@ -231,13 +245,13 @@ func (a *Agent) forgetSession(s *Session) {
 }
 
 var (
-	_ core.Agent                   = (*Agent)(nil)
-	_ core.AgentDoctorInfo         = (*Agent)(nil)
-	_ core.AgentSession            = (*Session)(nil)
-	_ core.AgentSessionCanceller   = (*Session)(nil)
-	_ core.PermissionApprovalAll   = (*Session)(nil)
-	_ core.BackgroundWorkReporter  = (*Session)(nil)
-	_ core.RunningTasksReporter    = (*Session)(nil)
+	_ core.Agent                  = (*Agent)(nil)
+	_ core.AgentDoctorInfo        = (*Agent)(nil)
+	_ core.AgentSession           = (*Session)(nil)
+	_ core.AgentSessionCanceller  = (*Session)(nil)
+	_ core.PermissionApprovalAll  = (*Session)(nil)
+	_ core.BackgroundWorkReporter = (*Session)(nil)
+	_ core.RunningTasksReporter   = (*Session)(nil)
 )
 
 // Session manages one Orca Bot chat session bridged into cc-connect.
@@ -322,11 +336,11 @@ func (s *Session) CurrentSessionID() string {
 	return ""
 }
 
-func (s *Session) Events() <-chan core.Event        { return s.events }
-func (s *Session) Alive() bool                      { return !s.closed.Load() && s.ctx.Err() == nil }
+func (s *Session) Events() <-chan core.Event           { return s.events }
+func (s *Session) Alive() bool                         { return !s.closed.Load() && s.ctx.Err() == nil }
 func (s *Session) SupportsPermissionApprovalAll() bool { return false }
-func (s *Session) RunningTasks() int                { return s.workers.RunningCount() }
-func (s *Session) HasBackgroundWork() bool          { return s.Alive() && s.workers.RunningCount() > 0 }
+func (s *Session) RunningTasks() int                   { return s.workers.RunningCount() }
+func (s *Session) HasBackgroundWork() bool             { return s.Alive() && s.workers.RunningCount() > 0 }
 
 func (s *Session) emit(ev core.Event) {
 	s.evMu.RLock()
@@ -387,13 +401,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		body = "请查看附件。"
 	}
 
-	req := sendMessageReq{
-		BotID:   s.agent.botID,
-		From:    s.agent.senderID,
-		Type:    "question",
-		Subject: buildSubject(body, messageID),
-		Body:    body,
-	}
+	req := sendMessageReq{Body: body}
 
 	// Route cc-connect decision card replies directly to their Orca Item.
 	// Only item-scoped sends may pass --file; ordinary messages embed saved
@@ -401,9 +409,15 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	targetChatID := s.CurrentSessionID()
 	if route, ok := s.items.matchDecisionPrompt(body); ok && route.Number > 0 {
 		req.ItemNumber = route.Number
-		req.Type = "handoff"
-		req.Subject = fmt.Sprintf("飞书卡片决策 #%d", route.Number)
-		req.Body = s.withDecisionSync(body, route.Number)
+		var err error
+		req.Body, err = s.withDecisionSync(body, &route)
+		if err != nil {
+			return err
+		}
+		if messageID == "" && route.EventID != "" {
+			// Synthetic decision turns may lack a platform message ID.
+			messageID = digest("decision", strconv.Itoa(route.Number), route.EventID, body)
+		}
 		req.Files = saved.AllPaths()
 		if route.ChatID != "" {
 			targetChatID = route.ChatID
@@ -417,6 +431,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	if targetChatID == "" {
 		if homeID, err := s.client.findHomeChat(s.ctx, s.agent.botID); err == nil && homeID != "" {
 			targetChatID = homeID
+			s.agent.queue.rememberHome(homeID)
 			s.chatID.Store(homeID)
 		}
 	}
@@ -424,13 +439,21 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		if snap, err := s.client.readSession(s.ctx, targetChatID, s.agent.readLimit); err == nil && snap != nil {
 			baseline = snap.Entries
 		} else if err != nil {
-			slog.Warn("orca: baseline read failed before send", "chat", targetChatID, "error", err)
+			slog.Warn("orca: baseline read failed before send")
 		}
 	}
 
 	// Deliver message via official Orca CLI (no manual feishu-reply hints!).
-	if err := s.client.sendMessage(s.ctx, req); err != nil {
+	req.ChatID = targetChatID
+	delivered, err := s.agent.queue.submit(s.ctx, messageID, req)
+	if err != nil {
 		return err
+	}
+	if !delivered {
+		// Release the foreground turn without attaching a delayed response to
+		// another message or keeping the engine's interactive lock offline.
+		s.emit(core.Event{Type: core.EventResult, Content: "NO_REPLY", Done: true})
+		return nil
 	}
 	s.hasSent.Store(true)
 
@@ -438,6 +461,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	if targetChatID == "" {
 		targetChatID = s.resolveHomeChatAfterSend()
 		if targetChatID != "" {
+			s.agent.queue.rememberHome(targetChatID)
 			s.chatID.Store(targetChatID)
 		}
 	}
@@ -513,6 +537,7 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 			}
 			return
 		}
+		s.agent.queue.rememberHome(chatID)
 		s.chatID.Store(chatID)
 	}
 
@@ -567,11 +592,11 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 				continue
 			}
 			consecutiveErrs++
-			slog.Warn("orca: agent read failed", "chat", chatID, "attempt", consecutiveErrs, "error", err)
+			slog.Warn("orca: agent read failed", "attempt", consecutiveErrs)
 			if consecutiveErrs >= maxConsecutiveReadErrors {
 				s.emit(core.Event{
 					Type:  core.EventError,
-					Error: fmt.Errorf("orca: agent read failed %d consecutive times: %w", consecutiveErrs, err),
+					Error: fmt.Errorf("orca: agent read failed %d consecutive times", consecutiveErrs),
 				})
 				return
 			}
@@ -705,12 +730,24 @@ func (s *Session) backgroundLoop() {
 
 // Only the bot in its own session can move a needs_you item to in-progress.
 // Look up the current version at reply time, since the card may be stale.
-func (s *Session) withDecisionSync(body string, number int) string {
+func (s *Session) withDecisionSync(body string, route *itemRoute) (string, error) {
+	number := route.Number
 	item, err := s.client.showItem(s.ctx, number)
 	if err != nil {
-		slog.Warn("orca: decision item lookup failed, requesting in-session check", "item", number, "error", err)
-	} else if item.Status != "needs_you" {
-		return body
+		slog.Warn("orca: decision item lookup failed, requesting in-session check", "item", number)
+	} else {
+		if chat := itemChatID(item); chat != "" {
+			if route.ChatID != "" && route.ChatID != chat {
+				return "", errRejected
+			}
+			route.ChatID = chat
+		}
+		if route.EventID == "" {
+			route.EventID = itemEventID(item)
+		}
+		if item.Status != "needs_you" {
+			return body, nil
+		}
 	}
 
 	version := "<Version>"
@@ -720,7 +757,7 @@ func (s *Session) withDecisionSync(body string, number int) string {
 	} else {
 		instruction = fmt.Sprintf("请先在当前会话执行 orca bot item show %d 核对 Version，若仍为 needs_you，再执行", number)
 	}
-	return body + fmt.Sprintf("\n\n[Orca 待办同步] %s orca bot item set %d --expected-version %s --status in-progress --comment '飞书决策卡已确认：<简短摘要>' 以消除 Orca 界面的 Needs you 待办，再继续推进或切换 waiting/done。", instruction, number, version)
+	return body + fmt.Sprintf("\n\n[Orca 待办同步] %s orca bot item set %d --expected-version %s --status in-progress --comment '飞书决策卡已确认：<简短摘要>' 以消除 Orca 界面的 Needs you 待办，再继续推进或切换 waiting/done。", instruction, number, version), nil
 }
 
 // RespondPermission handles answers for Orca `needs_you` items when cc-connect
@@ -743,14 +780,20 @@ func (s *Session) RespondPermission(requestID string, result core.PermissionResu
 		return nil
 	}
 	body := fmt.Sprintf("[飞书决策卡回传]\nItem: #%d\n用户选择/回复：%s\n请按此决定继续推进，并更新 Item #%d 的状态与评论。", route.Number, choice, route.Number)
-	return s.client.sendMessage(s.ctx, sendMessageReq{
-		BotID:      s.agent.botID,
-		From:       s.agent.senderID,
-		Type:       "handoff",
-		Subject:    fmt.Sprintf("飞书卡片决策 #%d", route.Number),
-		Body:       s.withDecisionSync(body, route.Number),
+	body, err := s.withDecisionSync(body, &route)
+	if err != nil {
+		return err
+	}
+	chat := route.ChatID
+	if chat == "" {
+		chat = s.CurrentSessionID()
+	}
+	_, err = s.agent.queue.submit(s.ctx, requestID, sendMessageReq{
+		ChatID:     chat,
+		Body:       body,
 		ItemNumber: route.Number,
 	})
+	return err
 }
 
 func formatPermissionAnswers(result core.PermissionResult) string {
@@ -800,18 +843,4 @@ func finalReplyText(segmentText, lastAssistantText string) string {
 		return segmentText
 	}
 	return lastAssistantText
-}
-
-func buildSubject(prompt, messageID string) string {
-	firstLine := strings.TrimSpace(strings.SplitN(prompt, "\n", 2)[0])
-	if firstLine != "" {
-		return oneLineClip(firstLine, 40)
-	}
-	if id := strings.TrimSpace(messageID); id != "" {
-		if len(id) > 6 {
-			id = id[len(id)-6:]
-		}
-		return "飞书消息 " + id
-	}
-	return "飞书消息"
 }

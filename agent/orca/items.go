@@ -13,9 +13,10 @@ import (
 )
 
 type itemRoute struct {
-	Number int
-	ChatID string
-	Title  string
+	EventID string
+	Number  int
+	ChatID  string
+	Title   string
 }
 
 // itemTracker bridges Orca `needs_you` items into cc-connect's native
@@ -46,7 +47,7 @@ func newItemTracker() *itemTracker {
 func (it *itemTracker) baseline(ctx context.Context, client *orcaClient, botID string) {
 	items, err := client.listNeedsYouItems(ctx, botID)
 	if err != nil {
-		slog.Debug("orca: needs-you baseline skipped", "bot", botID, "error", err)
+		slog.Debug("orca: needs-you baseline skipped")
 		return
 	}
 	it.mu.Lock()
@@ -55,9 +56,10 @@ func (it *itemTracker) baseline(ctx context.Context, client *orcaClient, botID s
 	for _, item := range items {
 		it.seenEvent[item.Number] = itemEventID(&item)
 		it.itemRoutes[item.Number] = itemRoute{
-			Number: item.Number,
-			ChatID: itemChatID(&item),
-			Title:  item.Title,
+			EventID: itemEventID(&item),
+			Number:  item.Number,
+			ChatID:  itemChatID(&item),
+			Title:   item.Title,
 		}
 	}
 }
@@ -65,7 +67,7 @@ func (it *itemTracker) baseline(ctx context.Context, client *orcaClient, botID s
 func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID string, emit func(core.Event)) {
 	summaries, err := client.listNeedsYouItems(ctx, botID)
 	if err != nil {
-		slog.Debug("orca: poll needs-you failed", "bot", botID, "error", err)
+		slog.Debug("orca: poll needs-you failed")
 		return
 	}
 
@@ -75,9 +77,10 @@ func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID strin
 		for _, item := range summaries {
 			it.seenEvent[item.Number] = itemEventID(&item)
 			it.itemRoutes[item.Number] = itemRoute{
-				Number: item.Number,
-				ChatID: itemChatID(&item),
-				Title:  item.Title,
+				EventID: itemEventID(&item),
+				Number:  item.Number,
+				ChatID:  itemChatID(&item),
+				Title:   item.Title,
 			}
 		}
 		it.mu.Unlock()
@@ -96,7 +99,7 @@ func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID strin
 	for _, summary := range toFetch {
 		detail, err := client.showItem(ctx, summary.Number)
 		if err != nil {
-			slog.Warn("orca: show needs-you item failed", "item", summary.Number, "error", err)
+			slog.Warn("orca: show needs-you item failed", "item", summary.Number)
 			continue
 		}
 		if detail.Status != "needs_you" {
@@ -112,9 +115,10 @@ func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID strin
 		}
 		it.seenEvent[detail.Number] = evID
 		route := itemRoute{
-			Number: detail.Number,
-			ChatID: itemChatID(detail),
-			Title:  detail.Title,
+			EventID: evID,
+			Number:  detail.Number,
+			ChatID:  itemChatID(detail),
+			Title:   detail.Title,
 		}
 		it.itemRoutes[detail.Number] = route
 		if len(questions) == 0 {

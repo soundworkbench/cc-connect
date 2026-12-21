@@ -89,12 +89,11 @@ func newTestAgent(t *testing.T, runner cliRunner, extra map[string]any) *Agent {
 	for k, v := range extra {
 		opts[k] = v
 	}
-	raw, err := New(opts)
+	raw, err := newAgent(opts, runner)
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
 	a := raw.(*Agent)
-	a.runnerOverride = runner
 	t.Cleanup(func() { _ = a.Stop() })
 	return a
 }
@@ -122,7 +121,7 @@ func TestNewValidationAndRegistration(t *testing.T) {
 	emptyHome := t.TempDir()
 	t.Setenv("HOME", emptyHome)
 	t.Setenv("PATH", t.TempDir())
-	ag, err := core.CreateAgent("orca", map[string]any{"bot_id": "bot-123"})
+	ag, err := core.CreateAgent("orca", map[string]any{"bot_id": "bot-123", "cc_data_dir": t.TempDir()})
 	if err != nil {
 		t.Fatalf("CreateAgent(orca) failed: %v", err)
 	}
@@ -130,6 +129,7 @@ func TestNewValidationAndRegistration(t *testing.T) {
 		t.Fatalf("Name() = %q, want orca", ag.Name())
 	}
 	oa := ag.(*Agent)
+	t.Cleanup(func() { _ = oa.Stop() })
 	if oa.orcaBin != "orca" || oa.orcaHome != "" || oa.senderID != defaultSenderID {
 		t.Fatalf("unexpected defaults: bin=%q home=%q sender=%q", oa.orcaBin, oa.orcaHome, oa.senderID)
 	}
@@ -1096,9 +1096,9 @@ type engineStubPlatform struct {
 	cards    []*core.Card
 }
 
-func (p *engineStubPlatform) Name() string                         { return "feishu" }
-func (p *engineStubPlatform) Start(core.MessageHandler) error      { return nil }
-func (p *engineStubPlatform) Stop() error                          { return nil }
+func (p *engineStubPlatform) Name() string                    { return "feishu" }
+func (p *engineStubPlatform) Start(core.MessageHandler) error { return nil }
+func (p *engineStubPlatform) Stop() error                     { return nil }
 func (p *engineStubPlatform) Reply(_ context.Context, _ any, s string) error {
 	p.mu.Lock()
 	p.sent = append(p.sent, s)
@@ -1313,15 +1313,17 @@ echo '{"ok":true,"result":{"items":[]}}'
 	t.Setenv("ORCA_AGENT_SESSION_ID", "should-be-stripped")
 
 	raw, err := New(map[string]any{
-		"bot_id":    "demo-bot",
-		"orca_bin":  scriptPath,
-		"orca_home": fakeHome,
-		"sender_id": "feishu-bridge-test",
+		"cc_data_dir": dir,
+		"bot_id":      "demo-bot",
+		"orca_bin":    scriptPath,
+		"orca_home":   fakeHome,
+		"sender_id":   "feishu-bridge-test",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ag := raw.(*Agent)
+	t.Cleanup(func() { _ = ag.Stop() })
 	chats, err := ag.ListSessions(context.Background())
 	if err != nil {
 		t.Fatalf("ListSessions via script failed: %v", err)

@@ -82,7 +82,7 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
 	}
 	dir := filepath.Join(absDataDir, "orca-attachments", scope)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		slog.Warn("orca: create attachments dir failed", "dir", dir, "error", err)
+		slog.Warn("orca: create attachments dir failed")
 		return appendAttachmentNotes(prompt, []string{"附件目录创建失败，附件未能传入"}), savedAttachments{}
 	}
 
@@ -104,7 +104,7 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
 		}
 		p, err := writeUniqueFile(dir, name, img.Data)
 		if err != nil {
-			slog.Warn("orca: write image attachment failed", "name", name, "error", err)
+			slog.Warn("orca: write image attachment failed")
 			notes = append(notes, fmt.Sprintf("图片 %s 保存失败，未传入", name))
 			continue
 		}
@@ -129,7 +129,7 @@ func prepareAttachments(dataDir, messageID, prompt string, images []core.ImageAt
 		}
 		p, err := writeUniqueFile(dir, name, f.Data)
 		if err != nil {
-			slog.Warn("orca: write file attachment failed", "name", name, "error", err)
+			slog.Warn("orca: write file attachment failed")
 			notes = append(notes, fmt.Sprintf("文件 %s 保存失败，未传入", name))
 			continue
 		}
