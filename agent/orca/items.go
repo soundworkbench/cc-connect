@@ -1,9 +1,7 @@
 package orca
 
 import (
-	"context"
 	"fmt"
-	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,7 +25,6 @@ type itemRoute struct {
 // Both paths are handled seamlessly.
 type itemTracker struct {
 	mu             sync.Mutex
-	baselined      bool
 	seenEvent      map[int]string       // itemNumber -> last surfaced eventId
 	pendingReq     map[string]itemRoute // requestID -> route
 	itemRoutes     map[int]itemRoute    // itemNumber -> route
@@ -43,15 +40,9 @@ func newItemTracker() *itemTracker {
 	}
 }
 
-func (it *itemTracker) baseline(ctx context.Context, client *orcaClient, botID string) {
-	items, err := client.listNeedsYouItems(ctx, botID)
-	if err != nil {
-		slog.Debug("orca: needs-you baseline skipped", "bot", botID, "error", err)
-		return
-	}
+func (it *itemTracker) baseline(items []orcaItem) {
 	it.mu.Lock()
 	defer it.mu.Unlock()
-	it.baselined = true
 	for _, item := range items {
 		it.seenEvent[item.Number] = itemEventID(&item)
 		it.itemRoutes[item.Number] = itemRoute{
@@ -62,27 +53,9 @@ func (it *itemTracker) baseline(ctx context.Context, client *orcaClient, botID s
 	}
 }
 
-func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID string, emit func(core.Event)) {
-	summaries, err := client.listNeedsYouItems(ctx, botID)
-	if err != nil {
-		slog.Debug("orca: poll needs-you failed", "bot", botID, "error", err)
-		return
-	}
-
+func (it *itemTracker) apply(summaries []orcaItem, lookup func(int) *orcaItem, emit func(core.Event)) bool {
+	changed := false
 	it.mu.Lock()
-	if !it.baselined {
-		it.baselined = true
-		for _, item := range summaries {
-			it.seenEvent[item.Number] = itemEventID(&item)
-			it.itemRoutes[item.Number] = itemRoute{
-				Number: item.Number,
-				ChatID: itemChatID(&item),
-				Title:  item.Title,
-			}
-		}
-		it.mu.Unlock()
-		return
-	}
 	var toFetch []orcaItem
 	for _, s := range summaries {
 		evID := itemEventID(&s)
@@ -94,12 +67,8 @@ func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID strin
 	it.mu.Unlock()
 
 	for _, summary := range toFetch {
-		detail, err := client.showItem(ctx, summary.Number)
-		if err != nil {
-			slog.Warn("orca: show needs-you item failed", "item", summary.Number, "error", err)
-			continue
-		}
-		if detail.Status != "needs_you" {
+		detail := lookup(summary.Number)
+		if detail == nil || detail.Status != "needs_you" {
 			continue
 		}
 		evID := itemEventID(detail)
@@ -128,6 +97,7 @@ func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID strin
 		}
 		it.mu.Unlock()
 
+		changed = true
 		emit(core.Event{
 			Type:      core.EventPermissionRequest,
 			RequestID: reqID,
@@ -136,6 +106,7 @@ func (it *itemTracker) poll(ctx context.Context, client *orcaClient, botID strin
 			Questions: questions,
 		})
 	}
+	return changed
 }
 
 func (it *itemTracker) consumePending(requestID string) (itemRoute, bool) {

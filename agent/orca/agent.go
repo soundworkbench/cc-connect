@@ -26,21 +26,24 @@ const (
 // Agent adapts an Orca Bot (accessed via the official `orca` CLI) to
 // cc-connect's unified core.Agent interface.
 type Agent struct {
-	botID          string
-	orcaBin        string
-	orcaHome       string
-	senderID       string
-	dataDir        string
-	pollInterval   time.Duration
-	turnTimeout    time.Duration
-	workPollEvery  time.Duration
-	itemPollEvery  time.Duration
-	readLimit      int
-	syncNeedsYou   bool
-	runnerOverride cliRunner // nil in production; set in tests
+	botID                        string
+	orcaBin                      string
+	orcaHome                     string
+	senderID                     string
+	dataDir                      string
+	pollInterval                 time.Duration
+	turnTimeout                  time.Duration
+	workPollEvery                time.Duration
+	itemPollEvery                time.Duration
+	idleAfter, deepIdleAfter     time.Duration
+	idleItemEvery, deepItemEvery time.Duration
+	readLimit                    int
+	syncNeedsYou                 bool
+	runnerOverride               cliRunner // nil in production; set in tests
 
 	mu       sync.Mutex
 	sessions map[*Session]struct{}
+	poller   *botPoller
 }
 
 // New constructs an Orca Bot agent from cc-connect options.
@@ -101,22 +104,19 @@ func New(opts map[string]any) (core.Agent, error) {
 		dataDir = ".cc-connect"
 	}
 
-	pollMs := getInt("poll_interval_ms", defaultPollIntervalMs)
-	if pollMs <= 0 {
-		pollMs = defaultPollIntervalMs
+	positive := func(key string, fallback int) int {
+		if n := getInt(key, fallback); n > 0 {
+			return n
+		}
+		return fallback
 	}
-	turnTimeoutSec := getInt("turn_timeout_sec", defaultTurnTimeoutSec)
-	if turnTimeoutSec <= 0 {
-		turnTimeoutSec = defaultTurnTimeoutSec
+	millis := func(key string, fallback int) time.Duration {
+		return time.Duration(positive(key, fallback)) * time.Millisecond
 	}
-	workPollMs := getInt("work_poll_interval_ms", defaultWorkPollMs)
-	if workPollMs <= 0 {
-		workPollMs = defaultWorkPollMs
-	}
-	itemPollMs := getInt("item_poll_interval_ms", defaultItemPollMs)
-	if itemPollMs <= 0 {
-		itemPollMs = defaultItemPollMs
-	}
+	workMs := positive("work_poll_ms", defaultWorkPollMs)
+	itemMs := positive("item_poll_ms", defaultItemPollMs)
+	idleAfter := millis("idle_after_ms", 120000)
+	idleItem := min(millis("idle_item_poll_ms", 15000), time.Minute)
 	readLimit := getInt("read_limit", defaultReadLimit)
 	if readLimit <= 0 || readLimit > 100 {
 		readLimit = defaultReadLimit
@@ -128,10 +128,14 @@ func New(opts map[string]any) (core.Agent, error) {
 		orcaHome:      orcaHome,
 		senderID:      senderID,
 		dataDir:       dataDir,
-		pollInterval:  time.Duration(pollMs) * time.Millisecond,
-		turnTimeout:   time.Duration(turnTimeoutSec) * time.Second,
-		workPollEvery: time.Duration(workPollMs) * time.Millisecond,
-		itemPollEvery: time.Duration(itemPollMs) * time.Millisecond,
+		pollInterval:  millis("poll_interval_ms", defaultPollIntervalMs),
+		turnTimeout:   time.Duration(positive("turn_timeout_sec", defaultTurnTimeoutSec)) * time.Second,
+		workPollEvery: millis("work_poll_interval_ms", workMs),
+		itemPollEvery: min(millis("item_poll_interval_ms", itemMs), time.Minute),
+		idleAfter:     idleAfter,
+		deepIdleAfter: max(idleAfter, millis("deep_idle_after_ms", 600000)),
+		idleItemEvery: idleItem,
+		deepItemEvery: max(idleItem, min(millis("deep_idle_item_poll_ms", 60000), time.Minute)),
 		readLimit:     readLimit,
 		syncNeedsYou:  getBool("sync_needs_you", true),
 		sessions:      make(map[*Session]struct{}),
@@ -195,19 +199,15 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		}
 	}
 
-	// Establish initial baselines so restarts never replay historical tasks
-	// or already-open needs-you items.
-	s.workers.baseline(ctx, s.client, a.botID)
-	if a.syncNeedsYou {
-		s.items.baseline(ctx, s.client, a.botID)
+	a.register(s)
+	go s.deliverBackground()
+	select {
+	case <-s.poller.ready:
+		return s, nil
+	case <-s.ctx.Done():
+		_ = s.Close()
+		return nil, s.ctx.Err()
 	}
-
-	s.startBackgroundLoop()
-
-	a.mu.Lock()
-	a.sessions[s] = struct{}{}
-	a.mu.Unlock()
-	return s, nil
 }
 
 func (a *Agent) Stop() error {
@@ -216,7 +216,6 @@ func (a *Agent) Stop() error {
 	for s := range a.sessions {
 		list = append(list, s)
 	}
-	a.sessions = make(map[*Session]struct{})
 	a.mu.Unlock()
 	for _, s := range list {
 		_ = s.Close()
@@ -224,34 +223,30 @@ func (a *Agent) Stop() error {
 	return nil
 }
 
-func (a *Agent) forgetSession(s *Session) {
-	a.mu.Lock()
-	delete(a.sessions, s)
-	a.mu.Unlock()
-}
-
 var (
-	_ core.Agent                   = (*Agent)(nil)
-	_ core.AgentDoctorInfo         = (*Agent)(nil)
-	_ core.AgentSession            = (*Session)(nil)
-	_ core.AgentSessionCanceller   = (*Session)(nil)
-	_ core.PermissionApprovalAll   = (*Session)(nil)
-	_ core.BackgroundWorkReporter  = (*Session)(nil)
-	_ core.RunningTasksReporter    = (*Session)(nil)
+	_ core.Agent                  = (*Agent)(nil)
+	_ core.AgentDoctorInfo        = (*Agent)(nil)
+	_ core.AgentSession           = (*Session)(nil)
+	_ core.AgentSessionCanceller  = (*Session)(nil)
+	_ core.PermissionApprovalAll  = (*Session)(nil)
+	_ core.BackgroundWorkReporter = (*Session)(nil)
+	_ core.RunningTasksReporter   = (*Session)(nil)
 )
 
 // Session manages one Orca Bot chat session bridged into cc-connect.
 type Session struct {
 	agent  *Agent
 	client *orcaClient
+	poller *botPoller
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	chatID   atomic.Value // string
-	events   chan core.Event
-	evMu     sync.RWMutex
-	evClosed bool
+	chatID  atomic.Value // string
+	events  chan core.Event
+	queueMu sync.Mutex
+	queued  []core.Event
+	pending chan struct{}
 
 	closeMu   sync.Mutex
 	closed    atomic.Bool
@@ -277,6 +272,7 @@ func newSession(parent context.Context, a *Agent, initialChatID string) *Session
 		ctx:     ctx,
 		cancel:  cancel,
 		events:  make(chan core.Event, 256),
+		pending: make(chan struct{}, 1),
 		workers: newWorkerTracker(),
 		items:   newItemTracker(),
 	}
@@ -286,33 +282,38 @@ func newSession(parent context.Context, a *Agent, initialChatID string) *Session
 	return s
 }
 
-func (s *Session) startBackgroundLoop() {
-	s.closeMu.Lock()
-	if s.closed.Load() {
-		s.closeMu.Unlock()
-		return
+// A session waiting on a user decision must not stall other subscribers.
+// Only the poller enqueues. Its CLI schedule never waits on an event reader.
+func (s *Session) enqueue(ev core.Event) {
+	s.queueMu.Lock()
+	s.queued = append(s.queued, ev)
+	s.queueMu.Unlock()
+	select {
+	case s.pending <- struct{}{}:
+	default:
 	}
-	s.wg.Add(1)
-	s.closeMu.Unlock()
+}
 
-	go func() {
-		defer s.wg.Done()
-		s.backgroundLoop()
-	}()
-
-	// Dedicated closer ensures s.events is closed strictly after every
-	// producer goroutine finishes, preventing send-on-closed-channel panics.
-	go func() {
-		<-s.ctx.Done()
-		s.wg.Wait()
-		s.closed.Store(true)
-		s.evMu.Lock()
-		if !s.evClosed {
-			s.evClosed = true
-			close(s.events)
+// The delivery goroutine owns closing events, after all foreground producers
+// exit. Parent cancellation also unregisters a session without an explicit Close.
+func (s *Session) deliverBackground() {
+	defer close(s.events)
+	defer s.wg.Wait()
+	defer s.Close()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.pending:
+			s.queueMu.Lock()
+			batch := s.queued
+			s.queued = nil
+			s.queueMu.Unlock()
+			for _, ev := range batch {
+				s.emit(ev)
+			}
 		}
-		s.evMu.Unlock()
-	}()
+	}
 }
 
 func (s *Session) CurrentSessionID() string {
@@ -322,18 +323,13 @@ func (s *Session) CurrentSessionID() string {
 	return ""
 }
 
-func (s *Session) Events() <-chan core.Event        { return s.events }
-func (s *Session) Alive() bool                      { return !s.closed.Load() && s.ctx.Err() == nil }
+func (s *Session) Events() <-chan core.Event           { return s.events }
+func (s *Session) Alive() bool                         { return !s.closed.Load() && s.ctx.Err() == nil }
 func (s *Session) SupportsPermissionApprovalAll() bool { return false }
-func (s *Session) RunningTasks() int                { return s.workers.RunningCount() }
-func (s *Session) HasBackgroundWork() bool          { return s.Alive() && s.workers.RunningCount() > 0 }
+func (s *Session) RunningTasks() int                   { return s.workers.RunningCount() }
+func (s *Session) HasBackgroundWork() bool             { return s.Alive() && s.workers.RunningCount() > 0 }
 
 func (s *Session) emit(ev core.Event) {
-	s.evMu.RLock()
-	defer s.evMu.RUnlock()
-	if s.evClosed {
-		return
-	}
 	select {
 	case s.events <- ev:
 	case <-s.ctx.Done():
@@ -433,6 +429,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		return err
 	}
 	s.hasSent.Store(true)
+	s.poller.notify()
 
 	// If no Home Chat existed before the first message, look it up now.
 	if targetChatID == "" {
@@ -498,7 +495,6 @@ func (s *Session) resolveHomeChatAfterSend() string {
 // pollTurn watches the Orca chat transcript after Send(), emitting:
 //   - EventText for each new assistant message (or in-place growth delta)
 //   - EventToolUse with Chinese StepList metadata for each new tool entry
-//   - EventTask for background worker lifecycle transitions
 //   - EventResult{Done: true} once state settles at "done"
 //   - EventError on timeout or sustained CLI failure
 func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []orcaEntry) {
@@ -525,7 +521,6 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 		lastAssistantText string
 		doneStablePolls   int
 		consecutiveErrs   int
-		lastWorkSync      time.Time
 	)
 
 	ticker := time.NewTicker(s.agent.pollInterval)
@@ -553,12 +548,6 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 			})
 			return
 		case <-ticker.C:
-		}
-
-		// Periodically sync background workers during long turns.
-		if time.Since(lastWorkSync) >= s.agent.workPollEvery {
-			lastWorkSync = time.Now()
-			s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
 		}
 
 		snap, err := s.client.readSession(turnCtx, chatID, s.agent.readLimit)
@@ -641,64 +630,19 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 				needed = 1
 			}
 			if doneStablePolls >= needed {
-				// One final worker sync before settling the turn.
-				s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
 				s.emit(core.Event{
 					Type:      core.EventResult,
 					Content:   finalReplyText(segmentText, lastAssistantText),
 					SessionID: chatID,
 					Done:      true,
 				})
-				// Check for any newly opened Needs-You items right after the
-				// turn settles; cc-connect's unsolicitedReader picks them up
-				// and renders native Feishu decision cards without blocking.
-				if s.agent.syncNeedsYou {
-					s.items.poll(s.ctx, s.client, s.agent.botID, s.emit)
-				}
+				// Coalesce the final worker and decision refresh with other turns.
+				s.poller.notify()
 				return
 			}
 		} else if sawNewActivity && state == "" {
 			// Unknown state with activity: keep waiting until done or timeout.
 			doneStablePolls = 0
-		}
-	}
-}
-
-func (s *Session) backgroundLoop() {
-	tickEvery := s.agent.workPollEvery
-	if s.agent.syncNeedsYou && s.agent.itemPollEvery < tickEvery {
-		tickEvery = s.agent.itemPollEvery
-	}
-	if tickEvery <= 0 {
-		tickEvery = defaultWorkPollMs * time.Millisecond
-	}
-
-	ticker := time.NewTicker(tickEvery)
-	defer ticker.Stop()
-
-	var lastWork, lastItem time.Time
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case now := <-ticker.C:
-			if !s.hasSent.Load() {
-				continue
-			}
-			s.turnMu.Lock()
-			busy := s.turnActive
-			s.turnMu.Unlock()
-			if busy {
-				continue
-			}
-			if now.Sub(lastWork) >= s.agent.workPollEvery {
-				lastWork = now
-				s.workers.sync(s.ctx, s.client, s.agent.botID, s.emit)
-			}
-			if s.agent.syncNeedsYou && now.Sub(lastItem) >= s.agent.itemPollEvery {
-				lastItem = now
-				s.items.poll(s.ctx, s.client, s.agent.botID, s.emit)
-			}
 		}
 	}
 }
@@ -743,6 +687,7 @@ func (s *Session) RespondPermission(requestID string, result core.PermissionResu
 		return nil
 	}
 	body := fmt.Sprintf("[飞书决策卡回传]\nItem: #%d\n用户选择/回复：%s\n请按此决定继续推进，并更新 Item #%d 的状态与评论。", route.Number, choice, route.Number)
+	defer s.poller.notify()
 	return s.client.sendMessage(s.ctx, sendMessageReq{
 		BotID:      s.agent.botID,
 		From:       s.agent.senderID,

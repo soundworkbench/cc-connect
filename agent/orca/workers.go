@@ -1,9 +1,7 @@
 package orca
 
 import (
-	"context"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,7 +125,6 @@ type trackedWorker struct {
 // native Feishu background task cards.
 type workerTracker struct {
 	mu        sync.Mutex
-	baselined bool
 	workers   map[string]*trackedWorker
 	liveCount atomic.Int32
 }
@@ -144,15 +141,9 @@ func (wt *workerTracker) RunningCount() int {
 
 // baseline records already-ended workers so session startup never replays
 // historical tasks as fresh cards.
-func (wt *workerTracker) baseline(ctx context.Context, client *orcaClient, botID string) {
-	snaps, err := client.listWork(ctx, botID)
-	if err != nil {
-		slog.Debug("orca: worker baseline skipped", "bot", botID, "error", err)
-		return
-	}
+func (wt *workerTracker) baseline(snaps []orcaWorkerSnapshot) {
 	wt.mu.Lock()
 	defer wt.mu.Unlock()
-	wt.baselined = true
 	for _, w := range snaps {
 		if !w.Active {
 			wt.workers[w.ID] = &trackedWorker{snap: w, ended: true}
@@ -160,25 +151,10 @@ func (wt *workerTracker) baseline(ctx context.Context, client *orcaClient, botID
 	}
 }
 
-func (wt *workerTracker) sync(ctx context.Context, client *orcaClient, botID string, emit func(core.Event)) {
-	snaps, err := client.listWork(ctx, botID)
-	if err != nil {
-		slog.Debug("orca: poll workers failed", "bot", botID, "error", err)
-		return
-	}
-
+func (wt *workerTracker) apply(snaps []orcaWorkerSnapshot, emit func(core.Event)) {
 	var events []core.Event
 
 	wt.mu.Lock()
-	if !wt.baselined {
-		wt.baselined = true
-		for _, w := range snaps {
-			if !w.Active {
-				wt.workers[w.ID] = &trackedWorker{snap: w, ended: true}
-			}
-		}
-	}
-
 	seenNow := make(map[string]struct{}, len(snaps))
 	bgTrue := true
 
