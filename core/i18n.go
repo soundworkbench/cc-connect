@@ -209,6 +209,18 @@ const (
 const MsgFeishuCardImageUnavailable MsgKey = "feishu_card_image_unavailable"
 
 const (
+	MsgCRMDisabled   MsgKey = "crm_disabled"
+	MsgCRMDenied     MsgKey = "crm_denied"
+	MsgCRMInvalid    MsgKey = "crm_invalid"
+	MsgCRMSelected   MsgKey = "crm_selected"
+	MsgCRMProcessing MsgKey = "crm_processing"
+	MsgCRMSaved      MsgKey = "crm_saved"
+	MsgCRMDuplicate  MsgKey = "crm_duplicate"
+	MsgCRMDiscarded  MsgKey = "crm_discarded"
+	MsgCRMFailed     MsgKey = "crm_failed"
+)
+
+const (
 	MsgPreviewThinking           MsgKey = "preview_thinking"
 	MsgPreviewElapsed            MsgKey = "preview_elapsed"
 	MsgPreviewSteps              MsgKey = "preview_steps"
@@ -810,6 +822,69 @@ const (
 )
 
 var messages = map[MsgKey]map[Language]string{
+	MsgCRMDisabled: {
+		LangEnglish:            "CRM is unavailable. Ask an administrator to configure your workspace.",
+		LangChinese:            "CRM 暂不可用，请联系管理员配置工作区。",
+		LangTraditionalChinese: "CRM 暫時無法使用，請聯絡管理員設定工作區。",
+		LangJapanese:           "CRM を利用できません。管理者にワークスペースの設定を依頼してください。",
+		LangSpanish:            "CRM no está disponible. Pide al administrador que configure tu espacio de trabajo.",
+	},
+	MsgCRMDenied: {
+		LangEnglish:            "Only the owner of this CRM draft can use this card.",
+		LangChinese:            "只有这份 CRM 草稿的本人可以操作。",
+		LangTraditionalChinese: "只有這份 CRM 草稿的擁有者可以操作。",
+		LangJapanese:           "このカードは CRM 下書きの所有者だけが操作できます。",
+		LangSpanish:            "Solo el propietario del borrador de CRM puede usar esta tarjeta.",
+	},
+	MsgCRMInvalid: {
+		LangEnglish:            "Invalid CRM action. Reopen the draft and confirm your choice.",
+		LangChinese:            "操作信息不完整，请重新打开 CRM 草稿并确认。",
+		LangTraditionalChinese: "操作資訊不完整，請重新開啟 CRM 草稿並確認。",
+		LangJapanese:           "操作情報が不足しています。CRM の下書きを開き直して確認してください。",
+		LangSpanish:            "Faltan datos. Vuelve a abrir el borrador de CRM y confirma la acción.",
+	},
+	MsgCRMSelected: {
+		LangEnglish:            "Selection saved. Confirm to submit.",
+		LangChinese:            "已选择主体，确认后才会提交。",
+		LangTraditionalChinese: "已選擇主體，確認後才會送出。",
+		LangJapanese:           "対象を選択しました。確認すると送信されます。",
+		LangSpanish:            "Selección guardada. Confirma para enviar.",
+	},
+	MsgCRMProcessing: {
+		LangEnglish:            "Processing. I’ll send you the result privately.",
+		LangChinese:            "处理中，结果将私信通知你。",
+		LangTraditionalChinese: "處理中，結果將以私訊通知你。",
+		LangJapanese:           "処理中です。結果は個別にお知らせします。",
+		LangSpanish:            "Procesando. Recibirás el resultado por mensaje privado.",
+	},
+	MsgCRMSaved: {
+		LangEnglish:            "Follow-up %s saved. You can undo it within 30 minutes.",
+		LangChinese:            "跟进 %s 已入库，30 分钟内可撤回。",
+		LangTraditionalChinese: "跟進 %s 已儲存，30 分鐘內可撤回。",
+		LangJapanese:           "フォローアップ %s を保存しました。30 分以内に取り消せます。",
+		LangSpanish:            "Seguimiento %s guardado. Puedes deshacerlo en 30 minutos.",
+	},
+	MsgCRMDuplicate: {
+		LangEnglish:            "Follow-up %s was already saved. You can undo it within 30 minutes of the original save.",
+		LangChinese:            "跟进 %s 已记录，无需重复提交。首次入库后 30 分钟内可撤回。",
+		LangTraditionalChinese: "跟進 %s 已記錄，無需重複送出。首次儲存後 30 分鐘內可撤回。",
+		LangJapanese:           "フォローアップ %s は保存済みです。初回保存から 30 分以内に取り消せます。",
+		LangSpanish:            "El seguimiento %s ya estaba registrado. Puedes deshacerlo en los 30 minutos siguientes al primer registro.",
+	},
+	MsgCRMDiscarded: {
+		LangEnglish:            "CRM draft discarded.",
+		LangChinese:            "已忽略这份 CRM 草稿。",
+		LangTraditionalChinese: "已忽略這份 CRM 草稿。",
+		LangJapanese:           "CRM の下書きを破棄しました。",
+		LangSpanish:            "Borrador de CRM descartado.",
+	},
+	MsgCRMFailed: {
+		LangEnglish:            "Couldn’t confirm the result. Check the follow-up in CRM before retrying.",
+		LangChinese:            "未能确认处理结果，请先在 CRM 核对跟进记录再重试。",
+		LangTraditionalChinese: "無法確認處理結果，請先在 CRM 核對跟進記錄再重試。",
+		LangJapanese:           "処理結果を確認できませんでした。再試行の前に CRM の記録を確認してください。",
+		LangSpanish:            "No se pudo confirmar el resultado. Comprueba el registro en CRM antes de reintentar.",
+	},
 	MsgFeishuCardImageUnavailable: {
 		LangEnglish:            "[Card image unavailable: Feishu restricts cross-app card images | sender %s | image_key=%s]",
 		LangChinese:            "[卡片图片无法下载：飞书限制跨应用卡片图片｜发送方 %s ｜image_key=%s]",

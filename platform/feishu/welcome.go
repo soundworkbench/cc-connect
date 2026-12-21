@@ -344,21 +344,25 @@ func (p *Platform) sendCardToOpenID(ctx context.Context, openID string, card *co
 }
 
 func (p *Platform) sendOpenIDMessage(ctx context.Context, openID, msgType, content string) error {
+	return p.sendPrivateMessage(ctx, larkim.CreateMessageV1ReceiveIDTypeOpenId, openID, msgType, content, "welcome")
+}
+
+func (p *Platform) sendPrivateMessage(ctx context.Context, idType, id, msgType, content, op string) error {
 	req := larkim.NewCreateMessageReqBuilder().
-		ReceiveIdType(larkim.CreateMessageV1ReceiveIDTypeOpenId).
+		ReceiveIdType(idType).
 		Body(larkim.NewCreateMessageReqBodyBuilder().
-			ReceiveId(openID).
+			ReceiveId(id).
 			MsgType(msgType).
 			Content(content).
 			Build()).
 		Build()
-	return p.withFreshTenantAccessTokenRetry(ctx, "welcome", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
+	return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
 		resp, err := client.Im.Message.Create(ctx, req, options...)
 		if err != nil {
-			return fmt.Errorf("%s: welcome api call: %w", p.tag(), err)
+			return fmt.Errorf("%s: %s api call: %w", p.tag(), op, err)
 		}
 		if !resp.Success() {
-			return fmt.Errorf("%s: welcome failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+			return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
 		}
 		return nil
 	})
