@@ -307,6 +307,9 @@ func TestSecretSubmitSavesAndNeverShowsTheValue(t *testing.T) {
 	if b, _ := os.ReadFile(filepath.Join(e.secrets.Dir(), "hubspot-token")); string(b) != fakeToken {
 		t.Fatalf("file = %q", b)
 	}
+	// Each submit starts its own delivery goroutine. Observe the save before
+	// updating so the assertions don't depend on goroutine scheduling.
+	waitUntil(t, "secret saved notice", func() bool { return len(notices.all()) == 1 })
 	again := submitSecret(e, "hubspot-token", "pat-na1-FAKE-replacement-value")
 	if again == nil || again.Header.Title != "✅ 已更新：hubspot-token" {
 		t.Fatalf("second save card = %+v", again)

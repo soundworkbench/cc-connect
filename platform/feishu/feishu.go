@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -174,6 +175,7 @@ type Platform struct {
 	wsClient         *larkws.Client
 	handler          core.MessageHandler
 	cardNavHandler   core.CardNavigationHandler
+	crm              *crmBridge
 	cancel           context.CancelFunc
 	catchup          *p2pCatchup
 	topics           *topicMemory
@@ -606,6 +608,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	base.configureTopicMemory(opts)
 	base.configureModelPage(opts)
 	base.configureWelcome(opts)
+	base.configureCRM(os.Getenv)
 	base.configureLiveCards(opts)
 	if !useInteractiveCard {
 		base.self = base
@@ -965,6 +968,10 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			p.cardDropped("chat_not_allowed", "chat", event.Event.Context.OpenChatID)
 			return nil, nil
 		}
+	}
+
+	if isCRMAction(event.Event.Action) {
+		return p.onCRMAction(event), nil
 	}
 
 	actionVal, _ := event.Event.Action.Value["action"].(string)
