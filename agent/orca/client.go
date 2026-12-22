@@ -325,11 +325,13 @@ func (c *orcaClient) findHomeChat(ctx context.Context, botID string) (string, er
 }
 
 type orcaEntry struct {
-	Kind  string `json:"kind"`
-	Role  string `json:"role,omitempty"`
-	Text  string `json:"text,omitempty"`
-	Name  string `json:"name,omitempty"`
-	State string `json:"state,omitempty"`
+	ID     json.RawMessage `json:"id,omitempty"`
+	TurnID json.RawMessage `json:"turnId,omitempty"`
+	Kind   string          `json:"kind"`
+	Role   string          `json:"role,omitempty"`
+	Text   string          `json:"text,omitempty"`
+	Name   string          `json:"name,omitempty"`
+	State  string          `json:"state,omitempty"`
 }
 
 type orcaReadResult struct {

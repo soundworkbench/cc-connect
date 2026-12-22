@@ -3790,6 +3790,10 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 // is sent as a reply (quoting the original) so the conversation stays threaded.
 // Falls back to creating a standalone message when no message ID exists.
 func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
+	if owner, ok := rctx.(ownerDM); ok {
+		msgType, body := buildReplyContent(content)
+		return p.sendPrivateMessage(ctx, larkim.CreateMessageV1ReceiveIDTypeOpenId, string(owner), msgType, body, "owner reply")
+	}
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
