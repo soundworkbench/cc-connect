@@ -32,6 +32,18 @@ func (a *Agent) register(s *Session) {
 		a.mu.Unlock()
 		return
 	}
+	a.ensurePollerLocked()
+	s.poller = a.poller
+	a.sessions[s] = struct{}{}
+	select {
+	case <-s.poller.ready:
+		s.poller.seed(s)
+	default: // run will seed all sessions before closing ready
+	}
+	a.mu.Unlock()
+}
+
+func (a *Agent) ensurePollerLocked() {
 	// A new generation must not overlap a cancelled CLI call.
 	for a.poller != nil && a.poller.ctx.Err() != nil {
 		old := a.poller
@@ -48,21 +60,28 @@ func (a *Agent) register(s *Session) {
 			ready: make(chan struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1)}
 		go a.poller.run()
 	}
-	s.poller = a.poller
-	a.sessions[s] = struct{}{}
-	select {
-	case <-s.poller.ready:
-		s.poller.seed(s)
-	default: // run will seed all sessions before closing ready
+}
+
+func (a *Agent) AsyncRepliesEnabled() bool { return a.replies != nil }
+
+// Keep one subscription alive across interactive session idle closes and
+// bridge restarts, including before the first foreground Send.
+func (a *Agent) StartAsyncReplies(deliver func(string) error) {
+	if a.replies == nil || deliver == nil {
+		return
 	}
-	a.mu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ensurePollerLocked()
+	a.pushReply = deliver
+	a.poller.notify()
 }
 
 func (a *Agent) forgetSession(s *Session) {
 	a.mu.Lock()
 	delete(a.sessions, s)
 	p := s.poller
-	last := p != nil
+	last := p != nil && a.pushReply == nil
 	for other := range a.sessions {
 		if other.poller == p {
 			last = false
@@ -122,9 +141,10 @@ func (p *botPoller) baseline() {
 	a.mu.Unlock()
 }
 
-func (p *botPoller) subscribers() (sessions []*Session, busy bool) {
+func (p *botPoller) subscribers() (sessions []*Session, busy bool, push func(string) error) {
 	p.agent.mu.Lock()
 	defer p.agent.mu.Unlock()
+	push = p.agent.pushReply
 	for s := range p.agent.sessions {
 		if s.poller != p || !s.hasSent.Load() || !s.Alive() {
 			continue
@@ -152,7 +172,7 @@ func (p *botPoller) intervals(now time.Time, busy bool) (work, item time.Duratio
 			item = max(item, a.deepItemEvery)
 		}
 	}
-	if !a.syncNeedsYou {
+	if !a.syncNeedsYou && a.replies == nil {
 		item = 0
 	}
 	return
@@ -177,13 +197,17 @@ func (p *botPoller) run() {
 		case <-next:
 		}
 		next = nil
-		sessions, busy := p.subscribers()
-		if len(sessions) == 0 {
+		sessions, busy, push := p.subscribers()
+		if len(sessions) == 0 && push == nil {
 			continue
+		}
+		if len(sessions) == 0 {
+			// No worker subscribers remain to refresh a formerly busy snapshot.
+			p.running = false
 		}
 		now := time.Now()
 		work, item := p.intervals(now, busy)
-		if work > 0 && (force || now.Sub(p.lastWork) >= work) {
+		if len(sessions) > 0 && work > 0 && (force || now.Sub(p.lastWork) >= work) {
 			p.lastWork = now
 			wasRunning := p.running
 			p.pollWork(sessions)
@@ -191,17 +215,21 @@ func (p *botPoller) run() {
 		}
 		if item > 0 && (force || time.Since(p.lastItem) >= item) && p.ctx.Err() == nil {
 			p.lastItem = time.Now()
-			if p.pollItems(sessions) {
+			if len(sessions) > 0 && p.agent.syncNeedsYou && p.pollItems(sessions) {
 				p.activity = time.Now()
 				if work == 0 {
 					p.lastWork = time.Now()
 					p.pollWork(sessions)
 				}
 			}
+			if push != nil && p.ctx.Err() == nil {
+				p.pollReplies(push)
+				p.lastItem = time.Now()
+			}
 		}
 		work, item = p.intervals(time.Now(), busy)
 		var due time.Time
-		if work > 0 {
+		if len(sessions) > 0 && work > 0 {
 			due = p.lastWork.Add(work)
 		}
 		if item > 0 && (due.IsZero() || p.lastItem.Add(item).Before(due)) {

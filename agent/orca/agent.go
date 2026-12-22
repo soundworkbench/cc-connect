@@ -42,6 +42,7 @@ type Agent struct {
 	idleItemEvery, deepItemEvery time.Duration
 	readLimit                    int
 	syncNeedsYou                 bool
+	replies                      *replySync
 	usageBin                     string
 	usageCmd                     []string
 	runnerOverride               cliRunner        // nil in production; set in tests
@@ -52,6 +53,7 @@ type Agent struct {
 	sessions     map[*Session]struct{}
 	botInfoCache *cachedBotInfo
 	poller       *botPoller
+	pushReply    func(string) error
 }
 
 // New constructs an Orca Bot agent from cc-connect options.
@@ -161,7 +163,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	usageCmd := parseUsageCmdOption(opts["usage_cmd"])
 
-	return &Agent{
+	a := &Agent{
 		botID:              botID,
 		orcaBin:            orcaBin,
 		orcaHome:           orcaHome,
@@ -183,7 +185,11 @@ func New(opts map[string]any) (core.Agent, error) {
 		readLimit:          readLimit,
 		syncNeedsYou:       getBool("sync_needs_you", true),
 		sessions:           make(map[*Session]struct{}),
-	}, nil
+	}
+	if getBool("sync_async_replies", false) {
+		a.replies = newReplySync(dataDir, getStr("cc_project"), botID)
+	}
+	return a, nil
 }
 
 func parseChatSessionMap(raw any) map[string]string {
@@ -315,6 +321,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 
 func (a *Agent) Stop() error {
 	a.mu.Lock()
+	var watcher *botPoller
+	if a.pushReply != nil {
+		watcher = a.poller
+		a.pushReply = nil
+		watcher.cancel()
+	}
 	list := make([]*Session, 0, len(a.sessions))
 	for s := range a.sessions {
 		list = append(list, s)
@@ -322,6 +334,9 @@ func (a *Agent) Stop() error {
 	a.mu.Unlock()
 	for _, s := range list {
 		_ = s.Close()
+	}
+	if watcher != nil {
+		<-watcher.done
 	}
 	return nil
 }
@@ -613,6 +628,19 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		req.Body = s.withDecisionSync(req.Body, req.ItemNumber)
 	}
 
+	// Reserve before reading the baseline or invoking the CLI. Even a
+	// complete turn between two watcher reads must invalidate the older read.
+	var replies *replySync
+	if s.isHomeChat && s.agent.replies != nil && targetChatID == s.CurrentSessionID() {
+		replies = s.agent.replies
+		replies.begin()
+		defer func() {
+			if replies != nil {
+				replies.end()
+			}
+		}()
+	}
+
 	// Capture baseline BEFORE sending so previous turns are never replayed.
 	var baseline []orcaEntry
 	if targetChatID == "" {
@@ -627,6 +655,9 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	if targetChatID != "" {
 		if snap, err := s.client.readSession(s.ctx, targetChatID, s.agent.readLimit); err == nil && snap != nil {
 			baseline = snap.Entries
+			if replies != nil {
+				s.agent.syncBeforeSend(targetChatID, snap)
+			}
 		} else if err != nil {
 			slog.Warn("orca: baseline read failed before send", "chat", targetChatID, "error", err)
 		}
@@ -674,9 +705,14 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	s.wg.Add(1)
 	s.closeMu.Unlock()
 
+	reservation := replies
+	replies = nil // the turn goroutine now owns the reservation
 	go func() {
 		defer s.wg.Done()
 		defer turnCancel()
+		if reservation != nil {
+			defer reservation.end()
+		}
 		defer func() {
 			s.turnMu.Lock()
 			if s.turnSeq.Load() == turnID {
@@ -993,6 +1029,9 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 				}
 				s.turnActive = false
 				s.turnMu.Unlock()
+				if r := s.agent.replies; r != nil && s.isHomeChat && chatID == s.CurrentSessionID() {
+					r.foreground(chatID, snap)
+				}
 				s.emit(core.Event{
 					Type:      core.EventResult,
 					Content:   finalReplyText(segmentText, lastAssistantText),

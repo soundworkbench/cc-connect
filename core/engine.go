@@ -1619,6 +1619,7 @@ func (e *Engine) Start() error {
 		return startErrs[0] // Return first error
 	}
 
+	e.startAsyncReplies()
 	e.startObserver()
 	return nil
 }

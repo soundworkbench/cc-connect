@@ -530,3 +530,21 @@ func (w *welcomer) attempts() int {
 	n, _ := strconv.Atoi(strings.TrimSpace(string(data)))
 	return n
 }
+
+// ownerDM is distinct from a chat_id replyContext. The API must address
+// the owner by open_id even if the last active conversation was a group.
+type ownerDM string
+
+func (p *Platform) OwnerReplyContext(adminFrom string) (any, bool) {
+	if p.groupOnly {
+		return nil, false
+	}
+	owner, _ := welcomeOwner(p.allowFrom)
+	if adminFrom != "" && adminFrom != "*" {
+		owner, _ = welcomeOwner(adminFrom)
+	}
+	if owner == "" || owner == p.getBotOpenID() || !core.AllowList(p.allowFrom, owner) {
+		return nil, false
+	}
+	return ownerDM(owner), true
+}

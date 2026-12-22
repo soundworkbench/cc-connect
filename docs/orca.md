@@ -52,3 +52,11 @@ Matching respects path boundaries (e.g., `/a/b` matches `/a/b` and `/a/b/file.pn
 On startup, `agent/orca` inspects `orca_bin`:
 - If `orca_bin` looks like a wrapper script or container invocation (e.g., `docker exec`) and neither `attachments_dir` nor `attachments_path_map` is configured, it logs a warning reminding you to mount the attachment directory or configure path mapping.
 - If `attachments_path_map` is configured but does not cover `attachments_dir`, it logs a warning so path mismatches are caught immediately.
+
+## Send asynchronous Home Chat replies to the owner
+
+Set `sync_async_replies = true` under `[projects.agent.options]` to forward completed Home Chat replies after worker, mail or automation wakes. The default is `false`. The shared poller uses the same active and idle intervals as Needs-You discovery, even when `sync_needs_you` is off. It can deliver after a restart before the next user message.
+
+Use one Feishu/Lark platform in the project. Set its `allow_from` to the owner's single `ou_` open ID. For a wider allowlist, set the project's `admin_from` to a single allowed owner open ID. This setting also grants privileged commands. Group-only platforms and ambiguous destinations receive nothing. The bridge addresses the owner by open ID even when the most recent conversation was a group.
+
+On first use the bridge skips existing replies. It saves a cursor digest under `<data_dir>/orca-replies/` scoped to the project, bot and Home Chat. Empty replies, `NO_REPLY` and foreground completions advance the cursor. A failed DM is retried on a later poll. If the CLI omits IDs, identical prompts and replies can be indistinguishable. When the cursor falls outside the CLI history window, only the latest final reply is forwarded.

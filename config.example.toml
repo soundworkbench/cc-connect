@@ -2197,6 +2197,7 @@ app_secret = "your-feishu-app-secret"
 # # sender_id = "feishu-bridge-orca"      # Optional: --from identifier in `orca orchestration send`
 # # poll_interval_ms = 600                # Optional: transcript poll interval (ms)
 # # turn_timeout_sec = 1800               # Optional: max turn wait time (seconds)
+# # sync_async_replies = false            # Forward final Home Chat replies to the single Feishu owner by DM
 # # sync_needs_you = true                 # Optional: bridge Orca Needs-You items to decision cards (default: true)
 # # work_poll_interval_ms = 2000          # Active worker checks (alias work_poll_ms)
 # # item_poll_interval_ms = 3000          # Active Needs-You checks (alias item_poll_ms)
