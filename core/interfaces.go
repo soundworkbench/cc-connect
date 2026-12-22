@@ -225,6 +225,13 @@ type SessionIDValidator interface {
 	ValidateSessionID(ctx context.Context, sessionID string) bool
 }
 
+// InitialSessionIDResolver is an optional interface for agents that bind
+// a channel to one pre-created remote session. A nonempty binding also
+// restricts resume and session selection to that same ID.
+type InitialSessionIDResolver interface {
+	ResolveInitialSessionID(sessionKey string) string
+}
+
 // TypingIndicator is an optional interface for platforms that can show a
 // "processing" indicator (typing bubble, emoji reaction, etc.) while the
 // agent is working. StartTyping is called when processing begins and returns

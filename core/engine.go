@@ -3915,6 +3915,18 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	if len(expected) > 0 && expected[0] != nil && (state != expected[0] || state.isStopped()) {
 		return expected[0]
 	}
+	// Select the agent to use for this session
+	agent := e.agent
+	if agentOverride != nil {
+		agent = agentOverride
+	}
+
+	ccKey := sessionKey
+	if ccSessionKey != "" {
+		ccKey = ccSessionKey
+	}
+
+	pinnedSessionID := pinnedSessionIDFor(agent, ccKey)
 	var carriedQueue *interactiveState
 	if ok && state.agentSession != nil && state.agentSession.Alive() {
 		// Verify the running agent session matches the current active session.
@@ -3922,6 +3934,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// process may still be alive. Reusing it would send messages to the
 		// wrong conversation context.
 		wantID := session.GetAgentSessionID()
+		if pinnedSessionID != "" {
+			wantID = pinnedSessionID
+		}
 		currentID := state.agentSession.CurrentSessionID()
 		// Reuse only when the live process matches what the Session expects:
 		// - IDs match (same Claude session), or
@@ -3960,17 +3975,6 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			carriedQueue = state
 		}
 		ok = false // prevent reading stale settings below
-	}
-
-	// Select the agent to use for this session
-	agent := e.agent
-	if agentOverride != nil {
-		agent = agentOverride
-	}
-
-	ccKey := sessionKey
-	if ccSessionKey != "" {
-		ccKey = ccSessionKey
 	}
 
 	// Inject per-session env vars so the agent subprocess can call `cc-connect cron add` etc.
@@ -4057,13 +4061,23 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		e.send(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
 	}
 
+	// A mapping can be added after the local session was created. Never
+	// let a stale default chat ID override the channel binding.
+	if pinnedSessionID != "" && startSessionID != pinnedSessionID {
+		startSessionID = pinnedSessionID
+		session.SetAgentSessionID(pinnedSessionID, agent.Name())
+		sessions.Save()
+	}
+
 	isResume := startSessionID != ""
 	startAt := time.Now()
 	agentSession, err := agent.StartSession(e.ctx, startSessionID)
 	startElapsed := time.Since(startAt)
 	if err != nil {
-		// If resume/continue failed, try a fresh session as fallback.
-		if startSessionID != "" {
+		// If resume/continue failed, try a fresh session as fallback — unless
+		// this channel is explicitly pinned by InitialSessionIDResolver, in
+		// which case falling back to "" would leak into the default session.
+		if startSessionID != "" && pinnedSessionID == "" {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
@@ -8024,6 +8038,13 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	}
 }
 
+func pinnedSessionIDFor(agent Agent, sessionKey string) string {
+	if resolver, ok := agent.(InitialSessionIDResolver); ok {
+		return strings.TrimSpace(resolver.ResolveInitialSessionID(sessionKey))
+	}
+	return ""
+}
+
 // applySessionFilter narrows agent sessions to those the given sessionKey may
 // see and switch to.
 //
@@ -8038,8 +8059,12 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 // IDs, and its "empty means pass through" escape hatch keeps the filter inert
 // until every session has a tracked ID.
 //
-// Outside multi-workspace mode the agent's list is returned unchanged.
+// Explicitly bound channels must also stay isolated outside multi-workspace
+// mode. Restrict the candidates for both text and card commands.
 func (e *Engine) applySessionFilter(sessions []AgentSessionInfo, sm *SessionManager, sessionKey string) []AgentSessionInfo {
+	if pinned := pinnedSessionIDFor(e.agent, sessionKey); pinned != "" {
+		sessions = filterOwnedSessions(sessions, map[string]struct{}{pinned: {}})
+	}
 	if e.filterExternalSessions {
 		sessions = filterOwnedSessions(sessions, sm.KnownAgentSessionIDs())
 	}
@@ -13126,6 +13151,15 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 		return e.handleSecretSubmit(args, sessionKey)
 	}
 
+	if prefix == "act" && (cmd == "/decision" || cmd == "/decision-form" || cmd == "/decision-all") && e.decisions != nil {
+		fields := strings.Fields(args)
+		if len(fields) == 0 {
+			return nil
+		}
+		if d := e.decisions.Get(fields[0]); d != nil && (d.Project != e.name || d.SessionKey != sessionKey || sessionKey == "") {
+			return nil
+		}
+	}
 	if prefix == "act" && cmd == "/decision-form" {
 		return e.handleDecisionForm(args)
 	}
@@ -16228,11 +16262,19 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	// Use the engine context (not the relay timeout context) so that the
 	// agent process is not killed when the relay deadline fires. The relay
 	// timeout only controls how long we *wait* for the response.
-	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
+	relayStartID := session.GetAgentSessionID()
+	// Resolve the originating channel, not the synthetic relay storage key.
+	relayPinnedID := pinnedSessionIDFor(agent, sourceSessionKey)
+	if relayPinnedID != "" && relayStartID != relayPinnedID {
+		relayStartID = relayPinnedID
+		session.SetAgentSessionID(relayPinnedID, agent.Name())
+		sessions.Save()
+	}
+	agentSession, err := agent.StartSession(e.ctx, relayStartID)
 	if err != nil {
 		// Resume failed — fall back to a fresh session so the relay is not
-		// permanently broken by a corrupted/stale session ID.
-		if session.GetAgentSessionID() != "" {
+		// permanently broken by a corrupted/stale session ID (unless pinned).
+		if session.GetAgentSessionID() != "" && relayPinnedID == "" {
 			slog.Warn("relay: session resume failed, trying fresh session",
 				"relay_key", relaySessionKey, "error", err)
 			session.SetAgentSessionID("", agent.Name())
@@ -16627,6 +16669,8 @@ func (e *Engine) cmdBindSetup(p Platform, msg *Message) {
 // injectSender is enabled and userID is non-empty. When userName is available
 // it is included as sender_name so the agent can identify who sent the message
 // by display name (useful in shared channel sessions with multiple users).
+// The role field (owner vs member) is computed server-side from admin_from so
+// callers cannot spoof owner privileges.
 func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionKey, channelKey string) string {
 	if !e.injectSender || userID == "" {
 		return content
@@ -16635,11 +16679,20 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 	if chatID == "" {
 		chatID = extractChannelID(sessionKey)
 	}
+	role := "member"
+	if e.isAdmin(userID) {
+		role = "owner"
+	}
 	if userName != "" {
 		safeName := strings.NewReplacer(`"`, `'`, "\n", " ", "\r", "").Replace(userName)
-		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" platform=%s chat_id=%s]\n%s", userID, safeName, platform, chatID, content)
+		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" role=%s platform=%s chat_id=%s]\n%s", userID, safeName, role, platform, chatID, content)
 	}
-	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s]\n%s", userID, platform, chatID, content)
+	return fmt.Sprintf("[cc-connect sender_id=%s role=%s platform=%s chat_id=%s]\n%s", userID, role, platform, chatID, content)
+}
+
+// ExtractChannelID extracts the channel/chat identifier from a cc-connect session key.
+func ExtractChannelID(sessionKey string) string {
+	return extractChannelID(sessionKey)
 }
 
 func extractChannelID(sessionKey string) string {

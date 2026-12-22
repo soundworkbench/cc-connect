@@ -119,6 +119,11 @@ func (m *taskCardManager) moveLocked(e *Engine, c *taskCard, mover TaskCardMover
 		c.writeMu.Lock()
 		defer c.writeMu.Unlock()
 		m.mu.Lock()
+		if c.retired {
+			c.moving = false
+			m.mu.Unlock()
+			return
+		}
 		view := m.viewLocked(e, c)
 		old, rc := c.handle, c.followCtx
 		m.mu.Unlock()

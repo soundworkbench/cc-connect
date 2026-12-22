@@ -26,21 +26,32 @@ const (
 // Agent adapts an Orca Bot (accessed via the official `orca` CLI) to
 // cc-connect's unified core.Agent interface.
 type Agent struct {
-	botID          string
-	orcaBin        string
-	orcaHome       string
-	senderID       string
-	dataDir        string
-	pollInterval   time.Duration
-	turnTimeout    time.Duration
-	workPollEvery  time.Duration
-	itemPollEvery  time.Duration
-	readLimit      int
-	syncNeedsYou   bool
-	runnerOverride cliRunner // nil in production; set in tests
+	botID                        string
+	orcaBin                      string
+	orcaHome                     string
+	senderID                     string
+	dataDir                      string
+	attachmentsDir               string
+	attachmentsPathMap           []pathMapping
+	chatSessionMap               map[string]string
+	pollInterval                 time.Duration
+	turnTimeout                  time.Duration
+	workPollEvery                time.Duration
+	itemPollEvery                time.Duration
+	idleAfter, deepIdleAfter     time.Duration
+	idleItemEvery, deepItemEvery time.Duration
+	readLimit                    int
+	syncNeedsYou                 bool
+	usageBin                     string
+	usageCmd                     []string
+	runnerOverride               cliRunner        // nil in production; set in tests
+	usageExecOverride            usageExecFunc    // nil in production; set in tests
+	nowFunc                      func() time.Time // nil in production; set in tests
 
-	mu       sync.Mutex
-	sessions map[*Session]struct{}
+	mu           sync.Mutex
+	sessions     map[*Session]struct{}
+	botInfoCache *cachedBotInfo
+	poller       *botPoller
 }
 
 // New constructs an Orca Bot agent from cc-connect options.
@@ -100,42 +111,133 @@ func New(opts map[string]any) (core.Agent, error) {
 	if dataDir == "" {
 		dataDir = ".cc-connect"
 	}
+	customAttachmentsDir := getStr("attachments_dir")
+	attachmentsDir := resolveAttachmentsRoot(dataDir, customAttachmentsDir)
+	attachmentsPathMap, err := parseAttachmentsPathMap(opts["attachments_path_map"])
+	if err != nil {
+		return nil, err
+	}
 
-	pollMs := getInt("poll_interval_ms", defaultPollIntervalMs)
-	if pollMs <= 0 {
-		pollMs = defaultPollIntervalMs
+	positive := func(key string, fallback int) int {
+		if n := getInt(key, fallback); n > 0 {
+			return n
+		}
+		return fallback
 	}
-	turnTimeoutSec := getInt("turn_timeout_sec", defaultTurnTimeoutSec)
-	if turnTimeoutSec <= 0 {
-		turnTimeoutSec = defaultTurnTimeoutSec
+	millis := func(key string, fallback int) time.Duration {
+		return time.Duration(positive(key, fallback)) * time.Millisecond
 	}
-	workPollMs := getInt("work_poll_interval_ms", defaultWorkPollMs)
-	if workPollMs <= 0 {
-		workPollMs = defaultWorkPollMs
-	}
-	itemPollMs := getInt("item_poll_interval_ms", defaultItemPollMs)
-	if itemPollMs <= 0 {
-		itemPollMs = defaultItemPollMs
-	}
+	workMs := positive("work_poll_ms", defaultWorkPollMs)
+	itemMs := positive("item_poll_ms", defaultItemPollMs)
+	idleAfter := millis("idle_after_ms", 120000)
+	idleItem := min(millis("idle_item_poll_ms", 15000), time.Minute)
 	readLimit := getInt("read_limit", defaultReadLimit)
 	if readLimit <= 0 || readLimit > 100 {
 		readLimit = defaultReadLimit
 	}
 
+	if check := inspectAttachmentVisibility(orcaBin, attachmentsDir, customAttachmentsDir != "", attachmentsPathMap); check.Message != "" {
+		attrs := []any{
+			"bot", botID,
+			"orca_bin", orcaBin,
+			"attachments_dir", attachmentsDir,
+		}
+		if check.Reason != "" {
+			attrs = append(attrs, "reason", check.Reason)
+		}
+		if len(attachmentsPathMap) > 0 {
+			attrs = append(attrs, "attachments_path_map", formatPathMappings(attachmentsPathMap))
+		}
+		if check.Level >= slog.LevelWarn {
+			slog.Warn(check.Message, attrs...)
+		} else {
+			slog.Info(check.Message, attrs...)
+		}
+	}
+
+	usageBin := getStr("usage_bin")
+	if usageBin == "" {
+		usageBin = getStr("agy_bin")
+	}
+	usageCmd := parseUsageCmdOption(opts["usage_cmd"])
+
 	return &Agent{
-		botID:         botID,
-		orcaBin:       orcaBin,
-		orcaHome:      orcaHome,
-		senderID:      senderID,
-		dataDir:       dataDir,
-		pollInterval:  time.Duration(pollMs) * time.Millisecond,
-		turnTimeout:   time.Duration(turnTimeoutSec) * time.Second,
-		workPollEvery: time.Duration(workPollMs) * time.Millisecond,
-		itemPollEvery: time.Duration(itemPollMs) * time.Millisecond,
-		readLimit:     readLimit,
-		syncNeedsYou:  getBool("sync_needs_you", true),
-		sessions:      make(map[*Session]struct{}),
+		botID:              botID,
+		orcaBin:            orcaBin,
+		orcaHome:           orcaHome,
+		senderID:           senderID,
+		dataDir:            dataDir,
+		attachmentsDir:     attachmentsDir,
+		attachmentsPathMap: attachmentsPathMap,
+		chatSessionMap:     parseChatSessionMap(opts["chat_session_map"]),
+		usageBin:           usageBin,
+		usageCmd:           usageCmd,
+		pollInterval:       millis("poll_interval_ms", defaultPollIntervalMs),
+		turnTimeout:        time.Duration(positive("turn_timeout_sec", defaultTurnTimeoutSec)) * time.Second,
+		workPollEvery:      millis("work_poll_interval_ms", workMs),
+		itemPollEvery:      min(millis("item_poll_interval_ms", itemMs), time.Minute),
+		idleAfter:          idleAfter,
+		deepIdleAfter:      max(idleAfter, millis("deep_idle_after_ms", 600000)),
+		idleItemEvery:      idleItem,
+		deepItemEvery:      max(idleItem, min(millis("deep_idle_item_poll_ms", 60000), time.Minute)),
+		readLimit:          readLimit,
+		syncNeedsYou:       getBool("sync_needs_you", true),
+		sessions:           make(map[*Session]struct{}),
 	}, nil
+}
+
+func parseChatSessionMap(raw any) map[string]string {
+	out := make(map[string]string)
+	switch m := raw.(type) {
+	case map[string]string:
+		for k, v := range m {
+			kk, vv := strings.TrimSpace(k), strings.TrimSpace(v)
+			if kk != "" && vv != "" {
+				out[kk] = vv
+			}
+		}
+	case map[string]any:
+		for k, v := range m {
+			s, _ := v.(string)
+			kk, vv := strings.TrimSpace(k), strings.TrimSpace(s)
+			if kk != "" && vv != "" {
+				out[kk] = vv
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// ResolveInitialSessionID implements core.InitialSessionIDResolver, binding
+// configured IM chat IDs to their dedicated isolated Orca chat UUIDs.
+func (a *Agent) ResolveInitialSessionID(sessionKey string) string {
+	if len(a.chatSessionMap) == 0 {
+		return ""
+	}
+	channelID := core.ExtractChannelID(sessionKey)
+	if channelID == "" {
+		return ""
+	}
+	if target, ok := a.chatSessionMap[channelID]; ok {
+		return strings.TrimSpace(target)
+	}
+	return ""
+}
+
+func (a *Agent) isMappedSessionID(chatID string) bool {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" || len(a.chatSessionMap) == 0 {
+		return false
+	}
+	for _, target := range a.chatSessionMap {
+		if strings.TrimSpace(target) == chatID {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Agent) client() *orcaClient {
@@ -186,28 +288,29 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
-	s := newSession(ctx, a, strings.TrimSpace(sessionID))
-	if s.CurrentSessionID() == "" {
-		if homeID, err := s.client.findHomeChat(ctx, a.botID); err == nil && homeID != "" {
-			s.chatID.Store(homeID)
-		} else if err != nil {
-			slog.Warn("orca: initial home chat lookup failed; will retry on send", "bot", a.botID, "error", err)
-		}
+	id := strings.TrimSpace(sessionID)
+	s := newSession(ctx, a, id)
+	homeID, err := s.client.findHomeChat(ctx, a.botID)
+	if err != nil {
+		slog.Warn("orca: initial home chat lookup failed", "bot", a.botID, "error", err)
+	}
+	s.isHomeChat = id == "" || (!a.isMappedSessionID(id) && (homeID == "" || homeID == id))
+	if id == "" && homeID != "" {
+		s.chatID.Store(homeID)
 	}
 
-	// Establish initial baselines so restarts never replay historical tasks
-	// or already-open needs-you items.
-	s.workers.baseline(ctx, s.client, a.botID)
-	if a.syncNeedsYou {
-		s.items.baseline(ctx, s.client, a.botID)
+	a.register(s)
+	go s.deliverBackground()
+	if s.poller == nil {
+		return s, nil
 	}
-
-	s.startBackgroundLoop()
-
-	a.mu.Lock()
-	a.sessions[s] = struct{}{}
-	a.mu.Unlock()
-	return s, nil
+	select {
+	case <-s.poller.ready:
+		return s, nil
+	case <-s.ctx.Done():
+		_ = s.Close()
+		return nil, s.ctx.Err()
+	}
 }
 
 func (a *Agent) Stop() error {
@@ -216,7 +319,6 @@ func (a *Agent) Stop() error {
 	for s := range a.sessions {
 		list = append(list, s)
 	}
-	a.sessions = make(map[*Session]struct{})
 	a.mu.Unlock()
 	for _, s := range list {
 		_ = s.Close()
@@ -224,34 +326,117 @@ func (a *Agent) Stop() error {
 	return nil
 }
 
-func (a *Agent) forgetSession(s *Session) {
-	a.mu.Lock()
-	delete(a.sessions, s)
-	a.mu.Unlock()
+var (
+	_ core.Agent                    = (*Agent)(nil)
+	_ core.AgentDoctorInfo          = (*Agent)(nil)
+	_ core.AgentSession             = (*Session)(nil)
+	_ core.InitialSessionIDResolver = (*Agent)(nil)
+	_ core.AgentSessionSteerer      = (*Session)(nil)
+	_ core.AgentSessionCanceller    = (*Session)(nil)
+	_ core.PermissionApprovalAll    = (*Session)(nil)
+	_ core.BackgroundWorkReporter   = (*Session)(nil)
+	_ core.RunningTasksReporter     = (*Session)(nil)
+)
+
+// steerTracker coordinates in-flight mid-turn `orca agent send --now` steers
+// with pollTurn so Turn 1 completing while a steered message is still queued
+// or running as Turn 2 can never prematurely finish pollTurn and drop Turn 2.
+type steerTracker struct {
+	mu              sync.Mutex
+	inFlight        int
+	fallbackPending int
+	fallbackSawUser bool
+	settledSeq      uint64
+	notify          chan struct{}
 }
 
-var (
-	_ core.Agent                   = (*Agent)(nil)
-	_ core.AgentDoctorInfo         = (*Agent)(nil)
-	_ core.AgentSession            = (*Session)(nil)
-	_ core.AgentSessionCanceller   = (*Session)(nil)
-	_ core.PermissionApprovalAll   = (*Session)(nil)
-	_ core.BackgroundWorkReporter  = (*Session)(nil)
-	_ core.RunningTasksReporter    = (*Session)(nil)
-)
+func newSteerTracker() *steerTracker {
+	return &steerTracker{
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (t *steerTracker) signal() {
+	select {
+	case t.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (t *steerTracker) beginSteer() {
+	t.mu.Lock()
+	t.inFlight++
+	t.mu.Unlock()
+}
+
+func (t *steerTracker) cancelSteer() {
+	t.mu.Lock()
+	if t.inFlight > 0 {
+		t.inFlight--
+	}
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *steerTracker) promoteToFallback() {
+	t.mu.Lock()
+	if t.inFlight > 0 {
+		t.inFlight--
+	}
+	t.fallbackPending++
+	t.fallbackSawUser = false
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *steerTracker) finishSteer() {
+	t.mu.Lock()
+	if t.inFlight > 0 {
+		t.inFlight--
+	}
+	t.settledSeq++
+	t.mu.Unlock()
+	t.signal()
+}
+
+func (t *steerTracker) observeFallbackEntry(role string) {
+	t.mu.Lock()
+	if t.fallbackPending > 0 {
+		switch role {
+		case "user":
+			t.fallbackSawUser = true
+		case "assistant":
+			if t.fallbackSawUser {
+				t.fallbackPending--
+				t.fallbackSawUser = false
+				t.settledSeq++
+			}
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *steerTracker) snapshot() (pending bool, settled uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.inFlight > 0 || t.fallbackPending > 0, t.settledSeq
+}
 
 // Session manages one Orca Bot chat session bridged into cc-connect.
 type Session struct {
 	agent  *Agent
 	client *orcaClient
+	poller *botPoller
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	chatID   atomic.Value // string
-	events   chan core.Event
-	evMu     sync.RWMutex
-	evClosed bool
+	isHomeChat bool
+	chatID     atomic.Value // string
+	events     chan core.Event
+	queueMu    sync.Mutex
+	queued     []core.Event
+	pending    chan struct{}
 
 	closeMu   sync.Mutex
 	closed    atomic.Bool
@@ -260,6 +445,8 @@ type Session struct {
 
 	turnMu     sync.Mutex
 	turnActive bool
+	turnCtx    context.Context
+	activeTurn *steerTracker
 	turnCancel context.CancelFunc
 	turnSeq    atomic.Uint64
 	toolSeq    atomic.Uint64
@@ -277,8 +464,9 @@ func newSession(parent context.Context, a *Agent, initialChatID string) *Session
 		ctx:     ctx,
 		cancel:  cancel,
 		events:  make(chan core.Event, 256),
+		pending: make(chan struct{}, 1),
 		workers: newWorkerTracker(),
-		items:   newItemTracker(),
+		items:   newItemTracker(a.decisionInstance(), a.botID),
 	}
 	if initialChatID != "" {
 		s.chatID.Store(initialChatID)
@@ -286,33 +474,38 @@ func newSession(parent context.Context, a *Agent, initialChatID string) *Session
 	return s
 }
 
-func (s *Session) startBackgroundLoop() {
-	s.closeMu.Lock()
-	if s.closed.Load() {
-		s.closeMu.Unlock()
-		return
+// A session waiting on a user decision must not stall other subscribers.
+// Only the poller enqueues. Its CLI schedule never waits on an event reader.
+func (s *Session) enqueue(ev core.Event) {
+	s.queueMu.Lock()
+	s.queued = append(s.queued, ev)
+	s.queueMu.Unlock()
+	select {
+	case s.pending <- struct{}{}:
+	default:
 	}
-	s.wg.Add(1)
-	s.closeMu.Unlock()
+}
 
-	go func() {
-		defer s.wg.Done()
-		s.backgroundLoop()
-	}()
-
-	// Dedicated closer ensures s.events is closed strictly after every
-	// producer goroutine finishes, preventing send-on-closed-channel panics.
-	go func() {
-		<-s.ctx.Done()
-		s.wg.Wait()
-		s.closed.Store(true)
-		s.evMu.Lock()
-		if !s.evClosed {
-			s.evClosed = true
-			close(s.events)
+// The delivery goroutine owns closing events, after all foreground producers
+// exit. Parent cancellation also unregisters a session without an explicit Close.
+func (s *Session) deliverBackground() {
+	defer close(s.events)
+	defer s.wg.Wait()
+	defer s.Close()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.pending:
+			s.queueMu.Lock()
+			batch := s.queued
+			s.queued = nil
+			s.queueMu.Unlock()
+			for _, ev := range batch {
+				s.emit(ev)
+			}
 		}
-		s.evMu.Unlock()
-	}()
+	}
 }
 
 func (s *Session) CurrentSessionID() string {
@@ -322,18 +515,13 @@ func (s *Session) CurrentSessionID() string {
 	return ""
 }
 
-func (s *Session) Events() <-chan core.Event        { return s.events }
-func (s *Session) Alive() bool                      { return !s.closed.Load() && s.ctx.Err() == nil }
+func (s *Session) Events() <-chan core.Event           { return s.events }
+func (s *Session) Alive() bool                         { return !s.closed.Load() && s.ctx.Err() == nil }
 func (s *Session) SupportsPermissionApprovalAll() bool { return false }
-func (s *Session) RunningTasks() int                { return s.workers.RunningCount() }
-func (s *Session) HasBackgroundWork() bool          { return s.Alive() && s.workers.RunningCount() > 0 }
+func (s *Session) RunningTasks() int                   { return s.workers.RunningCount() }
+func (s *Session) HasBackgroundWork() bool             { return s.Alive() && s.workers.RunningCount() > 0 }
 
 func (s *Session) emit(ev core.Event) {
-	s.evMu.RLock()
-	defer s.evMu.RUnlock()
-	if s.evClosed {
-		return
-	}
 	select {
 	case s.events <- ev:
 	case <-s.ctx.Done():
@@ -351,6 +539,8 @@ func (s *Session) Close() error {
 			s.turnCancel()
 			s.turnCancel = nil
 		}
+		s.turnCtx = nil
+		s.activeTurn = nil
 		s.turnActive = false
 		s.turnMu.Unlock()
 
@@ -374,14 +564,8 @@ func (s *Session) CancelTurn() error {
 	return nil
 }
 
-// Send delivers a user message (plus optional images/files) to the Orca bot
-// and starts polling the bot's chat transcript until the turn settles.
-func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
-	if !s.Alive() {
-		return errors.New("orca: session closed")
-	}
-
-	prompt, saved := prepareAttachments(s.agent.dataDir, messageID, prompt, images, files)
+func (s *Session) buildSendRequest(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment, defaultChatID string) (sendMessageReq, string) {
+	prompt, saved := prepareAttachments(s.agent.attachmentsDir, messageID, prompt, images, files, s.agent.attachmentsPathMap)
 	body := strings.TrimSpace(prompt)
 	if body == "" && !saved.Empty() {
 		body = "请查看附件。"
@@ -395,26 +579,46 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		Body:    body,
 	}
 
-	// Route cc-connect decision card replies directly to their Orca Item.
-	// Only item-scoped sends may pass --file; ordinary messages embed saved
-	// local paths directly in the message body so the bot reads them on disk.
-	targetChatID := s.CurrentSessionID()
-	if route, ok := s.items.matchDecisionPrompt(body); ok && route.Number > 0 {
-		req.ItemNumber = route.Number
-		req.Type = "handoff"
-		req.Subject = fmt.Sprintf("飞书卡片决策 #%d", route.Number)
-		req.Body = s.withDecisionSync(body, route.Number)
-		req.Files = saved.AllPaths()
-		if route.ChatID != "" {
-			targetChatID = route.ChatID
+	// Only Home Chat sessions handle Needs-You item routing; non-home isolated
+	// chats always stay pinned to their bound chat ID and never route to items
+	// or Home Chat.
+	targetChatID := defaultChatID
+	if s.isHomeChat {
+		if route, ok := s.items.matchDecisionPrompt(body); ok && route.Number > 0 {
+			req.ItemNumber = route.Number
+			req.Type = "handoff"
+			req.Subject = fmt.Sprintf("飞书卡片决策 #%d", route.Number)
+			req.Files = saved.AllPaths()
+			if route.ChatID != "" {
+				targetChatID = route.ChatID
+			}
+			return req, targetChatID
 		}
-	} else if !saved.Empty() {
+	}
+	if !saved.Empty() {
 		req.Body = saved.appendRefsToBody(req.Body)
+	}
+	return req, targetChatID
+}
+
+// Send delivers a user message (plus optional images/files) to the Orca bot
+// and starts polling the bot's chat transcript until the turn settles.
+func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	if !s.Alive() {
+		return errors.New("orca: session closed")
+	}
+
+	req, targetChatID := s.buildSendRequest(prompt, messageID, images, files, s.CurrentSessionID())
+	if req.ItemNumber > 0 {
+		req.Body = s.withDecisionSync(req.Body, req.ItemNumber)
 	}
 
 	// Capture baseline BEFORE sending so previous turns are never replayed.
 	var baseline []orcaEntry
 	if targetChatID == "" {
+		if !s.isHomeChat {
+			return errors.New("orca: non-home session has no bound chat ID")
+		}
 		if homeID, err := s.client.findHomeChat(s.ctx, s.agent.botID); err == nil && homeID != "" {
 			targetChatID = homeID
 			s.chatID.Store(homeID)
@@ -428,11 +632,16 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		}
 	}
 
-	// Deliver message via official Orca CLI (no manual feishu-reply hints!).
-	if err := s.client.sendMessage(s.ctx, req); err != nil {
+	// Use the direct chat API for ordinary prompts. Only a definite
+	// unsupported-command response is safe to retry via orchestration.
+	if req.ItemNumber == 0 {
+		req.ChatID = targetChatID
+	}
+	if err := s.sendRequest(req); err != nil {
 		return err
 	}
 	s.hasSent.Store(true)
+	s.poller.notify()
 
 	// If no Home Chat existed before the first message, look it up now.
 	if targetChatID == "" {
@@ -454,6 +663,9 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		s.turnCancel()
 	}
 	turnCtx, turnCancel := context.WithTimeout(s.ctx, s.agent.turnTimeout)
+	turn := newSteerTracker()
+	s.turnCtx = turnCtx
+	s.activeTurn = turn
 	s.turnCancel = turnCancel
 	s.turnActive = true
 	turnID := s.turnSeq.Add(1)
@@ -469,14 +681,138 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 			s.turnMu.Lock()
 			if s.turnSeq.Load() == turnID {
 				s.turnActive = false
+				s.turnCtx = nil
+				s.activeTurn = nil
 				s.turnCancel = nil
 			}
 			s.turnMu.Unlock()
 		}()
-		s.pollTurn(turnCtx, targetChatID, baseline)
+		s.pollTurn(turnCtx, turnID, targetChatID, baseline, turn)
 	}()
 
 	return nil
+}
+
+func (s *Session) sendRequest(req sendMessageReq) error {
+	if req.ItemNumber == 0 && req.ChatID != "" && len(req.Body) <= maxAgentSendArgBytes {
+		_, err := s.client.sendAgentMessage(s.ctx, req.ChatID, req.Body)
+		var cliErr *orcaCLIError
+		if !errors.As(err, &cliErr) || cliErr.Code != "unknown_command" {
+			return err
+		}
+	}
+	return s.client.sendMessage(s.ctx, req)
+}
+
+// Steer injects a mid-turn user message into the currently running Orca turn
+// via `orca agent send --now --json` and tracks its returned requestId via
+// `orca agent wait <request-id> --json`. Returns (false, nil) when idle, when
+// the message cannot use `agent send` (item reply, missing chat ID, oversized),
+// or on CLI error so cc-connect's engine safely queues the message instead.
+func (s *Session) Steer(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (bool, error) {
+	if !s.Alive() {
+		return false, nil
+	}
+
+	// Fast idle check before writing attachments to disk.
+	s.turnMu.Lock()
+	active := s.turnActive && s.activeTurn != nil
+	s.turnMu.Unlock()
+	if !active {
+		return false, nil
+	}
+
+	req, targetChatID := s.buildSendRequest(prompt, messageID, images, files, s.CurrentSessionID())
+	if targetChatID == "" || req.ItemNumber > 0 || len(req.Body) > maxAgentSendArgBytes {
+		return false, nil
+	}
+
+	// Atomically check turnActive and reserve an in-flight steer slot under
+	// s.turnMu so pollTurn cannot exit while `orca agent send --now` is running.
+	s.turnMu.Lock()
+	if !s.turnActive || s.activeTurn == nil || s.turnCtx == nil {
+		s.turnMu.Unlock()
+		return false, nil
+	}
+	turn := s.activeTurn
+	turnCtx := s.turnCtx
+	turn.beginSteer()
+	s.turnMu.Unlock()
+
+	res, err := s.client.steerAgentMessage(turnCtx, targetChatID, req.Body)
+	if err != nil {
+		turn.cancelSteer()
+		slog.Warn("orca: mid-turn steer via agent send --now failed; falling back to queue",
+			"bot", s.agent.botID, "chat", targetChatID, "error", err)
+		return false, nil
+	}
+
+	s.poller.notify()
+	reqID := res.requestID()
+	if reqID == "" {
+		turn.promoteToFallback()
+		return true, nil
+	}
+
+	s.closeMu.Lock()
+	if s.closed.Load() {
+		s.closeMu.Unlock()
+		turn.finishSteer()
+		return true, nil
+	}
+	s.wg.Add(1)
+	s.closeMu.Unlock()
+
+	go s.watchSteeredRequest(turnCtx, targetChatID, reqID, turn)
+	return true, nil
+}
+
+// watchSteeredRequest loops `orca agent wait <request-id>` until Orca confirms
+// the turn that took the steered message has ended (status == "done") or hit a
+// terminal non-done state ("unproven", "fenced", "refused"), or until turnCtx
+// is cancelled (/stop or session close).
+func (s *Session) watchSteeredRequest(turnCtx context.Context, chatID, requestID string, turn *steerTracker) {
+	defer s.wg.Done()
+	defer turn.finishSteer()
+
+	consecutiveErrs := 0
+	for {
+		if turnCtx.Err() != nil {
+			return
+		}
+		res, err := s.client.waitAgentRequest(turnCtx, requestID, defaultWaitSliceSec)
+		if err != nil {
+			if turnCtx.Err() != nil {
+				return
+			}
+			consecutiveErrs++
+			slog.Warn("orca: agent wait failed",
+				"chat", chatID, "request_id", requestID, "attempt", consecutiveErrs, "error", err)
+			if consecutiveErrs >= maxConsecutiveReadErrors {
+				return
+			}
+			select {
+			case <-time.After(s.agent.pollInterval):
+			case <-turnCtx.Done():
+				return
+			}
+			continue
+		}
+		consecutiveErrs = 0
+
+		status := strings.ToLower(strings.TrimSpace(res.Status))
+		switch status {
+		case "timed_out":
+			// Still queued, submitted, or turn_running: keep waiting.
+			continue
+		case "done":
+			return
+		default:
+			slog.Warn("orca: steered agent wait ended without done status",
+				"chat", chatID, "request_id", requestID, "status", res.Status, "reason", res.Reason, "message", res.Message)
+			return
+		}
+	}
 }
 
 func (s *Session) resolveHomeChatAfterSend() string {
@@ -498,10 +834,9 @@ func (s *Session) resolveHomeChatAfterSend() string {
 // pollTurn watches the Orca chat transcript after Send(), emitting:
 //   - EventText for each new assistant message (or in-place growth delta)
 //   - EventToolUse with Chinese StepList metadata for each new tool entry
-//   - EventTask for background worker lifecycle transitions
 //   - EventResult{Done: true} once state settles at "done"
 //   - EventError on timeout or sustained CLI failure
-func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []orcaEntry) {
+func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string, baseline []orcaEntry, turn *steerTracker) {
 	if chatID == "" {
 		chatID = s.resolveHomeChatAfterSend()
 		if chatID == "" {
@@ -525,7 +860,6 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 		lastAssistantText string
 		doneStablePolls   int
 		consecutiveErrs   int
-		lastWorkSync      time.Time
 	)
 
 	ticker := time.NewTicker(s.agent.pollInterval)
@@ -553,14 +887,10 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 			})
 			return
 		case <-ticker.C:
+		case <-turn.notify:
 		}
 
-		// Periodically sync background workers during long turns.
-		if time.Since(lastWorkSync) >= s.agent.workPollEvery {
-			lastWorkSync = time.Now()
-			s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
-		}
-
+		_, settledBeforeRead := turn.snapshot()
 		snap, err := s.client.readSession(turnCtx, chatID, s.agent.readLimit)
 		if err != nil {
 			if turnCtx.Err() != nil {
@@ -589,6 +919,7 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 
 		if deltaText != "" {
 			sawAssistantMsg = true
+			turn.observeFallbackEntry("assistant")
 			segmentText = updatedFull
 			lastAssistantText = updatedFull
 			s.emit(core.Event{
@@ -601,6 +932,11 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 		for _, entry := range added {
 			switch entry.Kind {
 			case "message":
+				turn.observeFallbackEntry(entry.Role)
+				if entry.Role == "user" && segmentText != "" {
+					s.emit(core.Event{Type: core.EventProgress, Content: formatProgressText(segmentText), SessionID: chatID})
+					segmentText = ""
+				}
 				if entry.Role == "assistant" && entry.Text != "" {
 					sawAssistantMsg = true
 					if segmentText == "" {
@@ -622,6 +958,10 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 			}
 		}
 
+		if pending, settled := turn.snapshot(); pending || settled != settledBeforeRead {
+			doneStablePolls = 0
+			continue
+		}
 		state := strings.ToLower(strings.TrimSpace(snap.State))
 		if isWorkingState(state) {
 			sawWorking = true
@@ -641,64 +981,31 @@ func (s *Session) pollTurn(turnCtx context.Context, chatID string, baseline []or
 				needed = 1
 			}
 			if doneStablePolls >= needed {
-				// One final worker sync before settling the turn.
-				s.workers.sync(turnCtx, s.client, s.agent.botID, s.emit)
+				s.turnMu.Lock()
+				if s.turnSeq.Load() != turnID {
+					s.turnMu.Unlock()
+					return
+				}
+				if pending, settled := turn.snapshot(); pending || settled != settledBeforeRead {
+					s.turnMu.Unlock()
+					doneStablePolls = 0
+					continue
+				}
+				s.turnActive = false
+				s.turnMu.Unlock()
 				s.emit(core.Event{
 					Type:      core.EventResult,
 					Content:   finalReplyText(segmentText, lastAssistantText),
 					SessionID: chatID,
 					Done:      true,
 				})
-				// Check for any newly opened Needs-You items right after the
-				// turn settles; cc-connect's unsolicitedReader picks them up
-				// and renders native Feishu decision cards without blocking.
-				if s.agent.syncNeedsYou {
-					s.items.poll(s.ctx, s.client, s.agent.botID, s.emit)
-				}
+				// Coalesce the final worker and decision refresh with other turns.
+				s.poller.notify()
 				return
 			}
 		} else if sawNewActivity && state == "" {
 			// Unknown state with activity: keep waiting until done or timeout.
 			doneStablePolls = 0
-		}
-	}
-}
-
-func (s *Session) backgroundLoop() {
-	tickEvery := s.agent.workPollEvery
-	if s.agent.syncNeedsYou && s.agent.itemPollEvery < tickEvery {
-		tickEvery = s.agent.itemPollEvery
-	}
-	if tickEvery <= 0 {
-		tickEvery = defaultWorkPollMs * time.Millisecond
-	}
-
-	ticker := time.NewTicker(tickEvery)
-	defer ticker.Stop()
-
-	var lastWork, lastItem time.Time
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case now := <-ticker.C:
-			if !s.hasSent.Load() {
-				continue
-			}
-			s.turnMu.Lock()
-			busy := s.turnActive
-			s.turnMu.Unlock()
-			if busy {
-				continue
-			}
-			if now.Sub(lastWork) >= s.agent.workPollEvery {
-				lastWork = now
-				s.workers.sync(s.ctx, s.client, s.agent.botID, s.emit)
-			}
-			if s.agent.syncNeedsYou && now.Sub(lastItem) >= s.agent.itemPollEvery {
-				lastItem = now
-				s.items.poll(s.ctx, s.client, s.agent.botID, s.emit)
-			}
 		}
 	}
 }
@@ -713,9 +1020,13 @@ func (s *Session) withDecisionSync(body string, number int) string {
 		return body
 	}
 
+	return decisionSyncInstruction(body, number, item)
+}
+
+func decisionSyncInstruction(body string, number int, item *orcaItem) string {
 	version := "<Version>"
 	instruction := "请先在当前会话执行"
-	if err == nil && item.Version > 0 {
+	if item != nil && item.Version > 0 {
 		version = strconv.Itoa(item.Version)
 	} else {
 		instruction = fmt.Sprintf("请先在当前会话执行 orca bot item show %d 核对 Version，若仍为 needs_you，再执行", number)
@@ -743,6 +1054,7 @@ func (s *Session) RespondPermission(requestID string, result core.PermissionResu
 		return nil
 	}
 	body := fmt.Sprintf("[飞书决策卡回传]\nItem: #%d\n用户选择/回复：%s\n请按此决定继续推进，并更新 Item #%d 的状态与评论。", route.Number, choice, route.Number)
+	defer s.poller.notify()
 	return s.client.sendMessage(s.ctx, sendMessageReq{
 		BotID:      s.agent.botID,
 		From:       s.agent.senderID,

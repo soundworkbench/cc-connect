@@ -2198,6 +2198,12 @@ app_secret = "your-feishu-app-secret"
 # # poll_interval_ms = 600                # Optional: transcript poll interval (ms)
 # # turn_timeout_sec = 1800               # Optional: max turn wait time (seconds)
 # # sync_needs_you = true                 # Optional: bridge Orca Needs-You items to decision cards (default: true)
+# # work_poll_interval_ms = 2000          # Active worker checks (alias work_poll_ms)
+# # item_poll_interval_ms = 3000          # Active Needs-You checks (alias item_poll_ms)
+# # idle_after_ms = 120000                # Pause worker checks after two empty lists and no active turn
+# # idle_item_poll_ms = 15000             # Needs-You interval while idle
+# # deep_idle_after_ms = 600000           # Time since last activity before deep idle
+# # deep_idle_item_poll_ms = 60000        # Needs-You intervals are capped at 60 seconds
 #
 # [[projects.platforms]]
 # type = "feishu"

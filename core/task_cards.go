@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"regexp"
 	"slices"
@@ -164,6 +165,12 @@ type taskCard struct {
 	handle     any         // set under both m.mu and writeMu; read under either
 	wake       chan struct{}
 
+	// Gateway failure disables the heartbeat, but real task events can
+	// still update the card. A failed platform handle is retired entirely.
+	progressFailures int
+	eventOnly        bool
+	retired          bool
+
 	// writeMu orders the card's platform writes: an update never lands on a
 	// card that a move has already folded.
 	writeMu   sync.Mutex
@@ -205,12 +212,13 @@ type taskCardManager struct {
 	seq      uint64
 	inflight *inflightStore // background tasks in progress, for resume after restart
 
-	openDelay  time.Duration // a task ending sooner shows on no card
-	minGap     time.Duration // between two updates of one card
-	tick       time.Duration // how often a card is checked for changes
-	idleBeat   time.Duration // a card unchanged this long shows a sign that its tasks are alive
-	summaryGap time.Duration // between two quick-model progress lines of one task
-	cliStale   time.Duration // an agent progress line older than this lets the quick model write
+	openDelay     time.Duration // a task ending sooner shows on no card
+	minGap        time.Duration // between two updates of one card
+	tick          time.Duration // how often a card is checked for changes
+	idleBeat      time.Duration // a card unchanged this long shows a sign that its tasks are alive
+	fetchProgress func(context.Context, QuickLineCfg, string, []map[string]string) (string, error)
+	summaryGap    time.Duration // between two quick-model progress lines of one task
+	cliStale      time.Duration // an agent progress line older than this lets the quick model write
 
 	followAfter int           // messages below a card before it moves down
 	followGap   time.Duration // between two placements of one card
@@ -218,17 +226,18 @@ type taskCardManager struct {
 
 func newTaskCardManager() *taskCardManager {
 	return &taskCardManager{
-		tasks:      make(map[string]*cardTask),
-		past:       make(map[string]*cardTask),
-		open:       make(map[string]*taskCard),
-		follow:     make(map[string]*taskCard),
-		busy:       make(map[string]int),
-		openDelay:  10 * time.Second,
-		minGap:     3 * time.Second,
-		tick:       5 * time.Second,
-		idleBeat:   25 * time.Second,
-		summaryGap: 30 * time.Second,
-		cliStale:   60 * time.Second,
+		tasks:         make(map[string]*cardTask),
+		past:          make(map[string]*cardTask),
+		open:          make(map[string]*taskCard),
+		follow:        make(map[string]*taskCard),
+		busy:          make(map[string]int),
+		openDelay:     10 * time.Second,
+		minGap:        3 * time.Second,
+		tick:          5 * time.Second,
+		idleBeat:      25 * time.Second,
+		fetchProgress: fetchQuickText,
+		summaryGap:    30 * time.Second,
+		cliStale:      60 * time.Second,
 
 		followAfter: taskCardFollowAfter,
 		followGap:   taskCardFollowGap,
@@ -295,6 +304,8 @@ func (m *taskCardManager) handle(e *Engine, p Platform, replyCtx any, agent Agen
 		if len(t.details) > taskCardDetailRows {
 			t.details = t.details[len(t.details)-taskCardDetailRows:]
 		}
+	} else if ev.StepCommand && !t.command {
+		t.command = true
 	}
 	switch ev.Kind {
 	case TaskProgress:
@@ -352,6 +363,9 @@ func (m *taskCardManager) reportedAgainLocked(e *Engine, t *cardTask, ev *TaskEv
 // refreshLocked shows a change on a card: a live card's own loop picks it up;
 // a settled one is written once more. Caller holds m.mu.
 func (m *taskCardManager) refreshLocked(e *Engine, c *taskCard) {
+	if c.retired {
+		return
+	}
 	if m.open[c.sessionKey] == c {
 		poke(c.wake)
 		return
@@ -365,6 +379,7 @@ func (m *taskCardManager) refreshLocked(e *Engine, c *taskCard) {
 		defer c.writeMu.Unlock()
 		if err := c.platform.UpdateTaskCard(e.ctx, c.handle, view); err != nil {
 			slog.Warn("task card: update failed", "card", taskCardID(c), "error", err)
+			return
 		}
 		cardEvent("task_card_update", c.sessionKey, taskCardID(c), "reason", "reported_again")
 	}()
@@ -480,6 +495,33 @@ func (m *taskCardManager) joinLocked(c *taskCard, t *cardTask) {
 	m.inflight.taskOpen(t.sessionKey, t.taskID, t.desc)
 }
 
+const taskCardFailureLimit = 3
+
+// Both the quick gateway and platform adapters wrap HTTP status in errors.
+var permanentTaskCardError = regexp.MustCompile(`(?i)\bHTTP(?: status)?[: ]+(401|403|404|410)\b`)
+
+func stopTaskCardRefresh(err error, failures int) bool {
+	return failures >= taskCardFailureLimit || errors.Is(err, ErrNotSupported) || permanentTaskCardError.MatchString(err.Error())
+}
+
+// retireLocked forgets an unusable handle. Remember its tasks like other
+// interrupted cards so late progress cannot reopen the same broken card.
+func (m *taskCardManager) retireLocked(c *taskCard) {
+	c.retired = true
+	if m.open[c.sessionKey] == c {
+		delete(m.open, c.sessionKey)
+	}
+	if m.follow[c.sessionKey] == c {
+		delete(m.follow, c.sessionKey)
+	}
+	for _, t := range c.tasks {
+		if !t.ended {
+			t.ended, t.endedAt, t.state = true, time.Now(), TaskCardInterrupted
+		}
+		m.dropLocked(t)
+	}
+}
+
 // run owns a card's updates after it opened: changes are merged so the card
 // is written at most every minGap, and the elapsed minutes stay current. A
 // card that has not changed for idleBeat (a subagent writing, not calling
@@ -491,6 +533,7 @@ func (m *taskCardManager) run(e *Engine, c *taskCard, shown TaskCardView) {
 	tick := time.NewTicker(m.tick)
 	defer tick.Stop()
 	changed := time.Now()
+	failures := 0
 	for {
 		if !sleepCtx(e.ctx, m.minGap) {
 			return
@@ -502,8 +545,11 @@ func (m *taskCardManager) run(e *Engine, c *taskCard, shown TaskCardView) {
 			return
 		}
 		m.mu.Lock()
+		if c.eventOnly {
+			tick.Stop()
+		}
 		view := m.viewLocked(e, c)
-		if !c.allEnded() && sameTaskView(view, shown) && time.Since(changed) >= m.idleBeat {
+		if !c.eventOnly && !c.allEnded() && sameTaskView(view, shown) && time.Since(changed) >= m.idleBeat {
 			for _, t := range c.tasks {
 				if !t.ended {
 					t.still = !t.still
@@ -526,11 +572,23 @@ func (m *taskCardManager) run(e *Engine, c *taskCard, shown TaskCardView) {
 			continue
 		}
 		c.writeMu.Lock()
-		if err := c.platform.UpdateTaskCard(e.ctx, c.handle, view); err != nil {
-			slog.Warn("task card: update failed", "card", taskCardID(c), "error", err)
-		}
+		err := c.platform.UpdateTaskCard(e.ctx, c.handle, view)
 		id := taskCardID(c)
+		if err != nil {
+			failures++
+			if final || stopTaskCardRefresh(err, failures) {
+				m.mu.Lock()
+				m.retireLocked(c)
+				m.mu.Unlock()
+				c.writeMu.Unlock()
+				slog.Warn("task card: refresh stopped", "card", id, "failures", failures, "error", err)
+				return
+			}
+			c.writeMu.Unlock()
+			continue
+		}
 		c.writeMu.Unlock()
+		failures = 0
 		shown, changed = view, time.Now()
 		if final {
 			cardEvent("task_card_end", c.sessionKey, id, "tasks", len(view.Rows), "reason", string(view.State))
@@ -981,7 +1039,7 @@ const taskResultPrompt = "你在给用户看的后台任务卡片上写这个任
 // summary's first sentence. Caller holds m.mu.
 func (m *taskCardManager) condenseLocked(e *Engine, c *cardTask) {
 	cfg := e.streamPreview.QuickLine
-	if !cfg.Enabled || c.summary == "" || briefEnough(c.summary) || cliDoneRe.MatchString(c.summary) {
+	if !cfg.Enabled || c.card.eventOnly || c.card.retired || c.summary == "" || briefEnough(c.summary) || cliDoneRe.MatchString(c.summary) {
 		return
 	}
 	c.condensing = true
@@ -1077,7 +1135,7 @@ const taskSummaryPrompt = "你在给用户看的后台任务卡片上写一行�
 // failure leaves the line as it was. Caller holds m.mu.
 func (m *taskCardManager) maybeSummarizeLocked(e *Engine, c *cardTask, idle bool) {
 	cfg := e.streamPreview.QuickLine
-	if !cfg.Enabled || c.ended || c.summarizing || c.card == nil || c.card.handle == nil ||
+	if !cfg.Enabled || c.ended || c.summarizing || c.card == nil || c.card.handle == nil || c.card.eventOnly || c.card.retired ||
 		time.Since(c.cliAt) < m.cliStale ||
 		c.steps == 0 || (!idle && c.steps == c.summarizedRows) ||
 		time.Since(c.lastSummaryAt) < m.summaryGap {
@@ -1097,14 +1155,24 @@ func (m *taskCardManager) maybeSummarizeLocked(e *Engine, c *cardTask, idle bool
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, quickLineTimeout(cfg))
 		defer cancel()
-		line, err := fetchQuickText(ctx, cfg, taskSummaryPrompt, []map[string]string{{"role": "user", "content": prompt}})
+		line, err := m.fetchProgress(ctx, cfg, taskSummaryPrompt, []map[string]string{{"role": "user", "content": prompt}})
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		c.summarizing = false
-		if err != nil {
-			slog.Info("task card: progress line skipped", "error", err)
+		card := c.card
+		if c.ended || card.eventOnly || card.retired || e.ctx.Err() != nil {
 			return
 		}
+		if err != nil {
+			card.progressFailures++
+			if stopTaskCardRefresh(err, card.progressFailures) {
+				card.eventOnly = true
+				poke(card.wake)
+				slog.Warn("task card: periodic refresh stopped", "card", taskCardID(card), "failures", card.progressFailures, "error", err)
+			}
+			return
+		}
+		card.progressFailures = 0
 		// The agent's own line wins if it arrived while the quick model wrote.
 		if !c.ended && !c.cliAt.After(asked) && line != c.recent {
 			c.recent = line

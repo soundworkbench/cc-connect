@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,8 +23,23 @@ const (
 	defaultWorkPollMs     = 2000
 	defaultItemPollMs     = 3000
 	defaultReadLimit      = 50
+	defaultWaitSliceSec   = 10
+	maxAgentSendArgBytes  = 100 * 1024
 	defaultCLITimeout     = 20 * time.Second
 )
+
+// execExitError wraps a non-zero exit from the Orca CLI while retaining its
+// stdout so commands like `orca agent wait` (which emit structured JSON with
+// exit code 2 for timed_out or exit code 1 for unproven/fenced/refused) can
+// still decode their JSON payload.
+type execExitError struct {
+	exitCode int
+	stdout   []byte
+	err      error
+}
+
+func (e *execExitError) Error() string { return e.err.Error() }
+func (e *execExitError) Unwrap() error { return e.err }
 
 // resolveDefaultOrcaBin finds the Orca CLI binary when orca_bin is not configured:
 //  1. <orcaHome>/.config/orca/cli/bin/orca (falling back to os.UserHomeDir() when orcaHome is empty)
@@ -85,7 +101,16 @@ func (r *execRunner) Run(ctx context.Context, args []string, stdin []byte) ([]by
 		if detail == "" {
 			detail = err.Error()
 		}
-		return nil, fmt.Errorf("orca %s: %s: %w", strings.Join(args[:min(len(args), 3)], " "), detail, err)
+		wrapped := fmt.Errorf("orca %s: %s: %w", strings.Join(args[:min(len(args), 3)], " "), detail, err)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && stdout.Len() > 0 {
+			return nil, &execExitError{
+				exitCode: exitErr.ExitCode(),
+				stdout:   append([]byte(nil), stdout.Bytes()...),
+				err:      wrapped,
+			}
+		}
+		return nil, wrapped
 	}
 	return stdout.Bytes(), nil
 }
@@ -135,7 +160,7 @@ func decodeOrcaResult(raw []byte, dst any) error {
 		return fmt.Errorf("orca: decode response: %w", err)
 	}
 	if env.OK != nil && !*env.OK {
-		return fmt.Errorf("orca: %s", extractOrcaError(env.Error))
+		return fmt.Errorf("orca: %w", extractOrcaError(env.Error))
 	}
 	payload := env.Result
 	if len(payload) == 0 {
@@ -150,29 +175,112 @@ func decodeOrcaResult(raw []byte, dst any) error {
 	return nil
 }
 
-func extractOrcaError(raw json.RawMessage) string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return "command returned ok=false"
+type orcaCLIError struct {
+	Code    string
+	Message string
+}
+
+func (e *orcaCLIError) Error() string {
+	if e.Code == "" {
+		return e.Message
 	}
-	var str string
-	if json.Unmarshal(trimmed, &str) == nil && str != "" {
-		return str
+	if e.Message == "" {
+		return e.Code
 	}
-	var obj struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
+	return e.Code + ": " + e.Message
+}
+
+func extractOrcaError(raw json.RawMessage) error {
+	var cliErr orcaCLIError
+	if json.Unmarshal(raw, &cliErr) == nil && (cliErr.Code != "" || cliErr.Message != "") {
+		return &cliErr
 	}
-	if json.Unmarshal(trimmed, &obj) == nil && (obj.Message != "" || obj.Code != "") {
-		if obj.Code != "" && obj.Message != "" {
-			return obj.Code + ": " + obj.Message
+	var msg string
+	if json.Unmarshal(raw, &msg) != nil || msg == "" {
+		msg = "command returned ok=false"
+	}
+	return &orcaCLIError{Message: msg}
+}
+
+type orcaBotInfo struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Agent string `json:"agent"`
+}
+
+type orcaBotsResult struct {
+	Bots []orcaBotInfo `json:"bots"`
+}
+
+func (c *orcaClient) listBots(ctx context.Context) ([]orcaBotInfo, error) {
+	raw, err := c.runner.Run(ctx, []string{"bot", "list", "--json"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res orcaBotsResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	return res.Bots, nil
+}
+
+type orcaRateLimitWindow struct {
+	UsedPercent      float64 `json:"usedPercent"`
+	WindowMinutes    int     `json:"windowMinutes"`
+	ResetsAt         int64   `json:"resetsAt"`
+	ResetDescription string  `json:"resetDescription"`
+}
+
+type orcaRateLimitBucket struct {
+	Name             string  `json:"name"`
+	Group            string  `json:"group"`
+	WindowName       string  `json:"windowName"`
+	UsedPercent      float64 `json:"usedPercent"`
+	WindowMinutes    int     `json:"windowMinutes"`
+	ResetsAt         int64   `json:"resetsAt"`
+	ResetDescription string  `json:"resetDescription"`
+}
+
+type orcaRateLimit struct {
+	Provider  string                `json:"provider"`
+	Session   *orcaRateLimitWindow  `json:"session"`
+	Weekly    *orcaRateLimitWindow  `json:"weekly"`
+	Monthly   *orcaRateLimitWindow  `json:"monthly"`
+	Buckets   []orcaRateLimitBucket `json:"buckets"`
+	UpdatedAt int64                 `json:"updatedAt"`
+	Error     string                `json:"error"`
+	Status    string                `json:"status"`
+}
+
+type orcaAccountListResult struct {
+	RateLimits map[string]json.RawMessage `json:"rateLimits"`
+}
+
+func (c *orcaClient) accountRateLimits(ctx context.Context) (map[string]orcaRateLimit, error) {
+	raw, err := c.runner.Run(ctx, []string{"account", "list", "--json"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res orcaAccountListResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	out := make(map[string]orcaRateLimit)
+	for key, val := range res.RateLimits {
+		trimmed := bytes.TrimSpace(val)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			continue
 		}
-		if obj.Message != "" {
-			return obj.Message
+		var rl orcaRateLimit
+		if err := json.Unmarshal(trimmed, &rl); err != nil {
+			continue
 		}
-		return obj.Code
+		if rl.Provider == "" && rl.Status == "" {
+			continue
+		}
+		out[key] = rl
 	}
-	return string(trimmed)
+	return out, nil
 }
 
 type orcaChat struct {
@@ -267,7 +375,140 @@ type sendMessageReq struct {
 	Files      []string
 }
 
+type agentSendReceipt struct {
+	RequestID     string `json:"requestId"`
+	Delivery      string `json:"delivery"`
+	OrcaSessionID string `json:"orcaSessionId"`
+}
+
+type agentSendResult struct {
+	Status    string           `json:"status"`
+	RequestID string           `json:"requestId"`
+	Receipt   agentSendReceipt `json:"receipt"`
+}
+
+func (r *agentSendResult) requestID() string {
+	if r == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(r.Receipt.RequestID); id != "" {
+		return id
+	}
+	return strings.TrimSpace(r.RequestID)
+}
+
+type agentWaitResult struct {
+	RequestID     string `json:"requestId"`
+	OrcaSessionID string `json:"orcaSessionId"`
+	Status        string `json:"status"` // "done", "timed_out", "unproven", "fenced", "refused"
+	Turn          string `json:"turn"`   // "own", "shared"
+	Outcome       string `json:"outcome"`
+	Stage         string `json:"stage"`     // "queued", "submitted", "turn_running"
+	BlockedOn     string `json:"blockedOn"` // "permission", "question"
+	Reason        string `json:"reason"`
+	Message       string `json:"message"`
+}
+
+// sendAgentMessage sends a plain user message directly to an Orca chat session
+// via `orca agent send`, avoiding the inter-agent mail envelope (`botRequest`
+// and `[Reply: orca orchestration reply --id ...]`) injected by `orchestration send`.
+func (c *orcaClient) sendAgentMessage(ctx context.Context, chatID, text string) (*agentSendResult, error) {
+	return c.sendAgentMessageWithOptions(ctx, chatID, text, false)
+}
+
+// steerAgentMessage injects a mid-turn steering message into an active Orca
+// chat session via `orca agent send --now --json` and returns the receipt
+// (including requestId for tracking via `orca agent wait`).
+func (c *orcaClient) steerAgentMessage(ctx context.Context, chatID, text string) (*agentSendResult, error) {
+	return c.sendAgentMessageWithOptions(ctx, chatID, text, true)
+}
+
+func (c *orcaClient) sendAgentMessageWithOptions(ctx context.Context, chatID, text string, now bool) (*agentSendResult, error) {
+	ref := strings.TrimSpace(chatID)
+	if ref == "" {
+		return nil, errors.New("orca: agent send requires a chat session ID")
+	}
+	if !strings.HasPrefix(ref, "orca_session_id:") {
+		ref = "orca_session_id:" + ref
+	}
+	// Use `--text=<value>` so messages beginning with `-` are never parsed as flags.
+	args := []string{"agent", "send", "--id", ref, "--text=" + text}
+	if now {
+		args = append(args, "--now")
+	}
+	args = append(args, "--json")
+
+	raw, err := c.runner.Run(ctx, args, nil)
+	if err != nil {
+		var exit *execExitError
+		if errors.As(err, &exit) {
+			var env orcaEnvelope
+			if json.Unmarshal(exit.stdout, &env) == nil && env.OK != nil && !*env.OK {
+				return nil, extractOrcaError(env.Error)
+			}
+		}
+		return nil, err
+	}
+	var res agentSendResult
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := decodeOrcaResult(raw, &res); err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(strings.TrimSpace(res.Status), "refused") {
+			return nil, &orcaCLIError{Code: "refused", Message: "agent send refused"}
+		}
+	}
+	return &res, nil
+}
+
+// waitAgentRequest waits up to timeoutSec seconds for the turn handling
+// requestID to finish via `orca agent wait <request-id> --timeout <n> --json`.
+// Orca exits 0 for "done", 2 for "timed_out", and 1 for "unproven"/"fenced"/
+// "refused", emitting structured JSON on stdout in all of those cases.
+func (c *orcaClient) waitAgentRequest(ctx context.Context, requestID string, timeoutSec int) (*agentWaitResult, error) {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		return nil, errors.New("orca: agent wait requires a request ID")
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = defaultWaitSliceSec
+	}
+	if timeoutSec > 600 {
+		timeoutSec = 600
+	}
+	args := []string{"agent", "wait", id, "--timeout", strconv.Itoa(timeoutSec), "--json"}
+	raw, err := c.runner.Run(ctx, args, nil)
+	if err != nil {
+		// Decode structured wait JSON even on expected non-zero exit codes
+		// (exit 2 = timed_out, exit 1 = unproven/fenced/refused).
+		payload := raw
+		if len(bytes.TrimSpace(payload)) == 0 {
+			var exitErr *execExitError
+			if errors.As(err, &exitErr) {
+				payload = exitErr.stdout
+			}
+		}
+		if len(bytes.TrimSpace(payload)) > 0 {
+			var res agentWaitResult
+			if decErr := decodeOrcaResult(payload, &res); decErr == nil && strings.TrimSpace(res.Status) != "" {
+				return &res, nil
+			}
+		}
+		return nil, err
+	}
+	var res agentWaitResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error {
+	_, err := c.runner.Run(ctx, messageArgs(req), []byte(req.Body))
+	return err
+}
+
+func messageArgs(req sendMessageReq) []string {
 	msgType := req.Type
 	if msgType == "" {
 		msgType = "question"
@@ -296,8 +537,7 @@ func (c *orcaClient) sendMessage(ctx context.Context, req sendMessageReq) error 
 	}
 	args = append(args, "--body-file", "-")
 
-	_, err := c.runner.Run(ctx, args, []byte(req.Body))
-	return err
+	return args
 }
 
 // orcaWorkListResult decodes `orca bot work list --bot <id> --json`.
@@ -306,6 +546,49 @@ type orcaWorkListResult struct {
 	Workers    []map[string]any `json:"workers"`
 	BotName    string           `json:"botName"`
 	Workspaces []map[string]any `json:"workspaces"`
+}
+
+type orcaWorktreeAgent struct {
+	OrcaSessionID        string `json:"orcaSessionId"`
+	State                string `json:"state"`
+	AgentType            string `json:"agentType"`
+	TaskTitle            string `json:"taskTitle"`
+	DisplayName          string `json:"displayName"`
+	ConversationName     string `json:"conversationName"`
+	LastAssistantMessage string `json:"lastAssistantMessage"`
+	ToolName             string `json:"toolName"`
+	ToolInput            string `json:"toolInput"`
+	UpdatedAt            int64  `json:"updatedAt"`
+}
+
+type orcaWorktree struct {
+	WorktreeID     string              `json:"worktreeId"`
+	Repo           string              `json:"repo"`
+	Path           string              `json:"path"`
+	Branch         string              `json:"branch"`
+	Bot            string              `json:"bot"`
+	BotHome        bool                `json:"botHome"`
+	DisplayName    string              `json:"displayName"`
+	Status         string              `json:"status"`
+	SidebarStatus  string              `json:"sidebarStatus"`
+	LastActivityAt int64               `json:"lastActivityAt"`
+	Agents         []orcaWorktreeAgent `json:"agents"`
+}
+
+type orcaWorktreePSResult struct {
+	Worktrees []orcaWorktree `json:"worktrees"`
+}
+
+func (c *orcaClient) listWorktrees(ctx context.Context) ([]orcaWorktree, error) {
+	raw, err := c.runner.Run(ctx, []string{"worktree", "ps", "--since", "24h", "--json"}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var res orcaWorktreePSResult
+	if err := decodeOrcaResult(raw, &res); err != nil {
+		return nil, err
+	}
+	return res.Worktrees, nil
 }
 
 func (c *orcaClient) listWork(ctx context.Context, botID string) ([]orcaWorkerSnapshot, error) {
@@ -321,10 +604,46 @@ func (c *orcaClient) listWork(ctx context.Context, botID string) ([]orcaWorkerSn
 	if len(rows) == 0 && len(res.Workers) > 0 {
 		rows = res.Workers
 	}
+
+	wsNameToID := make(map[string]string, len(res.Workspaces))
+	for _, ws := range res.Workspaces {
+		name := firstNonEmptyStr(ws, "name", "displayName")
+		id := firstNonEmptyStr(ws, "id", "worktreeId")
+		if name != "" && id != "" {
+			wsNameToID[name] = id
+		}
+	}
+
+	botName := strings.TrimSpace(res.BotName)
+	if botName == "" {
+		botName = strings.TrimSpace(botID)
+	}
+
 	out := make([]orcaWorkerSnapshot, 0, len(rows))
+	hasActive := false
 	for _, row := range rows {
 		if snap, ok := parseWorkerRow(row); ok {
+			if snap.BotName == "" {
+				snap.BotName = botName
+			}
+			if snap.WorktreeID == "" && snap.Workspace != "" {
+				if id, ok := wsNameToID[snap.Workspace]; ok {
+					snap.WorktreeID = id
+				}
+			}
+			if snap.Active {
+				hasActive = true
+			}
 			out = append(out, snap)
+		}
+	}
+
+	if hasActive {
+		wts, psErr := c.listWorktrees(ctx)
+		if psErr != nil {
+			slog.Debug("orca: worktree ps enrichment skipped", "bot", botID, "error", psErr)
+		} else if len(wts) > 0 {
+			enrichWorkerSnapshots(out, wts)
 		}
 	}
 	return out, nil
@@ -353,16 +672,23 @@ type orcaItemQuestion struct {
 	Decisions []orcaItemDecision `json:"decisions"`
 }
 
+type itemBot struct {
+	BotID string `json:"botId"`
+}
+
 type orcaItem struct {
-	UID         string            `json:"uid"`
-	Number      int               `json:"number"`
-	Title       string            `json:"title"`
-	Description string            `json:"description"`
-	Status      string            `json:"status"`
-	Version     int               `json:"version"`
-	LastEventID string            `json:"lastEventId"`
-	Chat        *orcaItemChat     `json:"chat"`
-	Question    *orcaItemQuestion `json:"question"`
+	Owner          itemBot           `json:"owner"`
+	Assignee       itemBot           `json:"assignee"`
+	LastActivityAt int64             `json:"lastActivityAt"`
+	UID            string            `json:"uid"`
+	Number         int               `json:"number"`
+	Title          string            `json:"title"`
+	Description    string            `json:"description"`
+	Status         string            `json:"status"`
+	Version        int               `json:"version"`
+	LastEventID    string            `json:"lastEventId"`
+	Chat           *orcaItemChat     `json:"chat"`
+	Question       *orcaItemQuestion `json:"question"`
 }
 
 type orcaItemListResult struct {

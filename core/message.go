@@ -511,10 +511,11 @@ type ModelSwitch struct {
 
 // UserQuestion represents a structured question from AskUserQuestion.
 type UserQuestion struct {
-	Question    string               `json:"question"`
-	Header      string               `json:"header"`
-	Options     []UserQuestionOption `json:"options"`
-	MultiSelect bool                 `json:"multiSelect"`
+	DecisionSource string               `json:"-"` // agent-owned identity, never derived from button text
+	Question       string               `json:"question"`
+	Header         string               `json:"header"`
+	Options        []UserQuestionOption `json:"options"`
+	MultiSelect    bool                 `json:"multiSelect"`
 }
 
 // UserQuestionOption is one choice in a UserQuestion.
