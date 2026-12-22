@@ -27,6 +27,11 @@ type botPoller struct {
 
 func (a *Agent) register(s *Session) {
 	a.mu.Lock()
+	if !s.isHomeChat {
+		a.sessions[s] = struct{}{}
+		a.mu.Unlock()
+		return
+	}
 	// A new generation must not overlap a cancelled CLI call.
 	for a.poller != nil && a.poller.ctx.Err() != nil {
 		old := a.poller
@@ -57,7 +62,13 @@ func (a *Agent) forgetSession(s *Session) {
 	a.mu.Lock()
 	delete(a.sessions, s)
 	p := s.poller
-	last := len(a.sessions) == 0
+	last := p != nil
+	for other := range a.sessions {
+		if other.poller == p {
+			last = false
+			break
+		}
+	}
 	if last {
 		p.cancel()
 	}
@@ -73,6 +84,9 @@ func (a *Agent) forgetSession(s *Session) {
 }
 
 func (p *botPoller) notify() {
+	if p == nil {
+		return
+	}
 	select {
 	case p.wake <- struct{}{}:
 	default:
@@ -100,7 +114,9 @@ func (p *botPoller) baseline() {
 	a.mu.Lock()
 	p.work, p.items = work, items
 	for s := range a.sessions {
-		p.seed(s)
+		if s.poller == p {
+			p.seed(s)
+		}
 	}
 	close(p.ready)
 	a.mu.Unlock()
@@ -110,7 +126,7 @@ func (p *botPoller) subscribers() (sessions []*Session, busy bool) {
 	p.agent.mu.Lock()
 	defer p.agent.mu.Unlock()
 	for s := range p.agent.sessions {
-		if !s.hasSent.Load() || !s.Alive() {
+		if s.poller != p || !s.hasSent.Load() || !s.Alive() {
 			continue
 		}
 		sessions = append(sessions, s)

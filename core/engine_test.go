@@ -11312,7 +11312,7 @@ func TestBuildSenderPrompt_Enabled(t *testing.T) {
 	e.SetInjectSender(true)
 
 	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "")
-	expected := "[cc-connect sender_id=user123 sender_name=\"Alice\" platform=feishu chat_id=channel42]\nhello world"
+	expected := "[cc-connect sender_id=user123 sender_name=\"Alice\" role=member platform=feishu chat_id=channel42]\nhello world"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
 	}
@@ -11343,7 +11343,7 @@ func TestBuildSenderPrompt_EmptyUserName(t *testing.T) {
 	e.SetInjectSender(true)
 
 	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "")
-	expected := "[cc-connect sender_id=user1 platform=feishu chat_id=ch]\nhello"
+	expected := "[cc-connect sender_id=user1 role=member platform=feishu chat_id=ch]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
 	}
@@ -11354,9 +11354,40 @@ func TestBuildSenderPrompt_NameWithSpaces(t *testing.T) {
 	e.SetInjectSender(true)
 
 	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "")
-	expected := "[cc-connect sender_id=U999 sender_name=\"Jim Tang\" platform=slack chat_id=C012]\nhi"
+	expected := "[cc-connect sender_id=U999 sender_name=\"Jim Tang\" role=member platform=slack chat_id=C012]\nhi"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
+	}
+}
+
+func TestBuildSenderPrompt_RoleOwnerAndMember(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetAdminFrom("ou_owner")
+
+	ownerPrompt := e.buildSenderPrompt("合并 PR", "ou_owner", "测试群主", "feishu", "feishu:oc_group", "")
+	wantOwner := "[cc-connect sender_id=ou_owner sender_name=\"测试群主\" role=owner platform=feishu chat_id=oc_group]\n合并 PR"
+	if ownerPrompt != wantOwner {
+		t.Fatalf("owner prompt:\ngot  %q\nwant %q", ownerPrompt, wantOwner)
+	}
+
+	memberPrompt := e.buildSenderPrompt("报一个 Bug", "ou_member", "测试成员甲", "feishu", "feishu:oc_group", "")
+	wantMember := "[cc-connect sender_id=ou_member sender_name=\"测试成员甲\" role=member platform=feishu chat_id=oc_group]\n报一个 Bug"
+	if memberPrompt != wantMember {
+		t.Fatalf("member prompt:\ngot  %q\nwant %q", memberPrompt, wantMember)
+	}
+
+	ownerNoName := e.buildSenderPrompt("hi", "ou_owner", "", "feishu", "feishu:oc_group", "")
+	wantOwnerNoName := "[cc-connect sender_id=ou_owner role=owner platform=feishu chat_id=oc_group]\nhi"
+	if ownerNoName != wantOwnerNoName {
+		t.Fatalf("owner without name:\ngot  %q\nwant %q", ownerNoName, wantOwnerNoName)
+	}
+
+	// Empty admin_from must fail closed as member, never owner.
+	e.SetAdminFrom("")
+	failClosed := e.buildSenderPrompt("hi", "ou_owner", "测试群主", "feishu", "feishu:oc_group", "")
+	if !strings.Contains(failClosed, " role=member ") {
+		t.Fatalf("empty admin_from must yield role=member, got %q", failClosed)
 	}
 }
 
@@ -11430,7 +11461,7 @@ func TestBuildSenderPrompt_ChannelKeyOverridesSessionKey(t *testing.T) {
 	// When channelKey is provided, it should be used as chat_id instead of
 	// extracting from sessionKey (which would give "g" for dingtalk).
 	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX")
-	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
+	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" role=member platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
 	}
@@ -11443,7 +11474,7 @@ func TestBuildSenderPrompt_FallbackWithoutChannelKey(t *testing.T) {
 	// When channelKey is empty, extractChannelID heuristic should detect
 	// the 4-segment format and extract the correct channel.
 	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "")
-	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
+	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" role=member platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
 	}

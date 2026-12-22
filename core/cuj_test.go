@@ -4112,3 +4112,82 @@ func TestSegmentedCardOpensAtTurnStartBeforeAgentEvent(t *testing.T) {
 	}
 	s.events <- Event{Type: EventResult, Content: "answer", Done: true}
 }
+
+// A choice can outlive the foreground session. A new message must still get
+// its own answer while the original card tracks the pending operation.
+type decisionJourneyAgent struct{ resultAgent }
+
+func (*decisionJourneyAgent) LegacyDecisionSource(Decision) string { return "" }
+func (*decisionJourneyAgent) SubmitDecision(context.Context, Decision) (string, MsgKey) {
+	return "receipt", MsgDecisionAccepted
+}
+func (*decisionJourneyAgent) DecisionStatus(context.Context, Decision) MsgKey {
+	return MsgDecisionRunning
+}
+
+type decisionJourneySession struct{ askSession }
+
+func (s *decisionJourneySession) Send(prompt, id string, images []ImageAttachment, files []FileAttachment) error {
+	if prompt == "start" {
+		q := askQuestions[0]
+		q.DecisionSource = "example-choice"
+		s.events <- Event{Type: EventPermissionRequest, RequestID: "choice", ToolName: "AskUserQuestion", Questions: []UserQuestion{q}}
+		return nil
+	}
+	s.events <- Event{Type: EventResult, Content: "answer to " + prompt, Done: true}
+	return nil
+}
+
+func TestCUJ_Decision1_ChatContinuesWhileChoiceRuns(t *testing.T) {
+	p := &decisionPlatform{stubCardPlatform: stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+	s := &decisionJourneySession{askSession: askSession{events: make(chan Event, 8)}}
+	a := &decisionJourneyAgent{resultAgent{session: s}}
+	dir := t.TempDir()
+	e := NewEngine("example", a, []Platform{p}, filepath.Join(dir, "sessions.json"), LangEnglish)
+	defer e.Stop()
+	ds, err := NewDecisionStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.SetDecisionStore(ds, 12)
+	send := func(text string) {
+		e.ReceiveMessage(p, &Message{SessionKey: decKey, Platform: p.Name(), UserID: "user", MessageID: text, Content: text, ReplyCtx: "ctx"})
+	}
+	wait := func(check func() bool) {
+		t.Helper()
+		until := time.Now().Add(3 * time.Second)
+		for !check() {
+			if time.Now().After(until) {
+				t.Fatalf("visible answers: %v", p.getSent())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	send("start")
+	wait(func() bool { return strings.Contains(strings.Join(p.getSent(), " "), "卡片发给你了") })
+	p.dmu.Lock()
+	cards := append([]*Card(nil), p.idCards...)
+	p.dmu.Unlock()
+	if len(cards) != 1 {
+		t.Fatalf("cards = %d", len(cards))
+	}
+	var action string
+	for _, elem := range cards[0].Elements {
+		if row, ok := elem.(CardActions); ok {
+			action = row.Buttons[0].Value
+			break
+		}
+	}
+	if action == "" || e.handleCardNav(action, decKey) == nil {
+		t.Fatal("missing decision action")
+	}
+	wait(func() bool {
+		c := p.patchedCard("om_test")
+		return c != nil && strings.Contains(cardText(c), "Still in progress")
+	})
+	send("followup")
+	wait(func() bool { return strings.Contains(strings.Join(p.getSent(), " "), "answer to followup") })
+	if strings.Contains(strings.Join(p.getSent(), " "), "【决定】") {
+		t.Fatal("choice was also sent as a chat turn")
+	}
+}

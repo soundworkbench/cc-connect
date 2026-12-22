@@ -127,6 +127,7 @@ func init() {
 
 type replyContext struct {
 	source           string
+	isGroup          bool
 	p2pThread        bool
 	inThread         bool // the trigger message sits in a topic (Feishu thread_id set)
 	messageID        string
@@ -158,6 +159,7 @@ type Platform struct {
 	ackEmoji                   string
 	doneEmoji                  string
 	allowFrom                  string
+	groupAllowFrom             string
 	allowChat                  string
 	groupOnly                  bool
 	groupReplyAll              bool
@@ -203,6 +205,7 @@ type Platform struct {
 	peerBots               map[string]string // app_id -> friendly alias, for quoted-reply attribution
 	mentionMap             map[string]string // agent name -> open_id (for outbound @ resolution)
 	userNameCache          sync.Map          // open_id -> display name
+	chatMemberNameRefresh  sync.Map          // chat_id -> time.Time (cooldown for Im.ChatMembers.Get fallback)
 	chatNameCache          sync.Map          // chat_id -> chat name
 	chatKinds              sync.Map          // chat_id -> chatKind, from received messages
 	secrets                atomic.Pointer[core.SecretStore]
@@ -408,6 +411,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	}
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom(name, allowFrom)
+	groupAllowFrom, _ := opts["group_allow_from"].(string)
 	allowChat, _ := opts["allow_chat"].(string)
 	groupOnly, _ := opts["group_only"].(bool)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
@@ -578,6 +582,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		ackEmoji:                   ackEmoji,
 		doneEmoji:                  doneEmoji,
 		allowFrom:                  allowFrom,
+		groupAllowFrom:             groupAllowFrom,
 		allowChat:                  allowChat,
 		groupOnly:                  groupOnly,
 		groupReplyAll:              groupReplyAll,
@@ -962,10 +967,13 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		return nil, nil
 	}
 
-	// Check allow_chat filter: skip card actions from chats this platform doesn't own.
+	// Check allow_chat filter: skip card actions from group chats this platform
+	// doesn't own, while keeping owner-only P2P cards working even when
+	// allow_chat narrows group access to specific group chat IDs.
 	if event.Event.Context != nil && event.Event.Context.OpenChatID != "" {
-		if !core.AllowList(p.allowChat, event.Event.Context.OpenChatID) {
-			p.cardDropped("chat_not_allowed", "chat", event.Event.Context.OpenChatID)
+		openChatID := event.Event.Context.OpenChatID
+		if !core.AllowList(p.allowChat, openChatID) && (p.groupOnly || !p.isP2PChat(openChatID)) {
+			p.cardDropped("chat_not_allowed", "chat", openChatID)
 			return nil, nil
 		}
 	}
@@ -2106,26 +2114,34 @@ func (p *Platform) handleMessageEvent(ctx context.Context, event *larkim.P2Messa
 		}
 	}
 
-	if !core.AllowList(p.allowFrom, userID) {
-		slog.Debug(p.tag()+": message from unauthorized user", "user", userID)
-		// Announce the rejection only when the sender deliberately addressed
-		// the bot (p2p chat or explicit @mention). Group messages merely
-		// overheard via group_reply_all are dropped silently — replying to
-		// every unauthorized group member would flood the chat, and the
-		// unauthorized-chat branch below is silent for the same reason.
-		if chatType != "group" || isBotMentioned(msg.Mentions, p.getBotOpenID()) {
-			p.replyUnauthorizedAccess(ctx, replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey})
+	if chatType == "group" {
+		if !core.AllowList(p.allowChat, chatID) {
+			slog.Debug(p.tag()+": message from unauthorized chat", "chat_id", chatID)
+			return nil
 		}
-		return nil
-	}
-
-	if chatType == "group" && !core.AllowList(p.allowChat, chatID) {
-		slog.Debug(p.tag()+": message from unauthorized chat", "chat_id", chatID)
-		return nil
-	}
-	if chatType != "group" && p.groupOnly {
-		slog.Debug(p.tag()+": p2p message skipped (group_only=true)", "chat_type", chatType)
-		return nil
+		effectiveAllowFrom := p.allowFrom
+		if strings.TrimSpace(p.groupAllowFrom) != "" {
+			effectiveAllowFrom = p.groupAllowFrom
+		}
+		if !core.AllowList(effectiveAllowFrom, userID) {
+			slog.Debug(p.tag()+": message from unauthorized group user", "chat_id", chatID, "user", userID)
+			// Announce the rejection only when the sender explicitly @mentioned
+			// the bot; messages overheard via group_reply_all are dropped silently.
+			if isBotMentioned(msg.Mentions, p.getBotOpenID()) {
+				p.replyUnauthorizedAccess(ctx, replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, isGroup: true})
+			}
+			return nil
+		}
+	} else {
+		if !core.AllowList(p.allowFrom, userID) {
+			slog.Debug(p.tag()+": message from unauthorized user", "user", userID)
+			p.replyUnauthorizedAccess(ctx, replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey})
+			return nil
+		}
+		if p.groupOnly {
+			slog.Debug(p.tag()+": p2p message skipped (group_only=true)", "chat_type", chatType)
+			return nil
+		}
 	}
 
 	if msg.Content == nil && msgType != "merge_forward" {
@@ -2153,6 +2169,7 @@ func (p *Platform) handleMessageEvent(ctx context.Context, event *larkim.P2Messa
 	parentID := stringValue(msg.ParentId)
 
 	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey,
+		isGroup:   chatType == "group",
 		p2pThread: p.p2pThreadIsolation && chatType != "group" && stringValue(msg.ThreadId) != "",
 		inThread:  stringValue(msg.ThreadId) != ""}
 	if !p.isIsolatedThreadSession(sessionKey) {
@@ -2223,7 +2240,11 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 	// Resolve user and chat names asynchronously so SDK dispatcher is not blocked.
 	userName := ""
 	if userID != "" {
-		userName = p.resolveUserName(userID)
+		if rctx.isGroup && chatID != "" {
+			userName = p.resolveUserNameInChat(chatID, userID)
+		} else {
+			userName = p.resolveUserName(userID)
+		}
 	}
 	chatName := p.resolveChatName(chatID)
 
@@ -2600,6 +2621,30 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 // message reaches the engine. The SDK client has no request timeout, so without
 // it a request on a dead keep-alive connection blocks the message forever.
 var nameLookupTimeout = 5 * time.Second
+var chatMemberNameRefreshCooldown = 60 * time.Second
+
+// isP2PChat reports whether chatID is known (or resolves via Im.Chat.Get) to be
+// a private 1-on-1 chat. Used by onCardAction so narrowing allow_chat to a
+// specific group does not block the owner's P2P decision cards.
+func (p *Platform) isP2PChat(chatID string) bool {
+	if chatID == "" {
+		return false
+	}
+	if v, ok := p.chatKinds.Load(chatID); ok {
+		return v.(chatKind).chatType == "p2p"
+	}
+	if p.client == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ownerNameWait)
+	defer cancel()
+	mode, err := p.lookupChatMode(ctx, chatID)
+	if err != nil || mode == "" {
+		return false
+	}
+	p.chatKinds.Store(chatID, chatKind{chatType: mode})
+	return mode == "p2p"
+}
 
 // resolveUserName fetches a user's display name via the Contact API, with caching.
 func (p *Platform) resolveUserName(openID string) string {
@@ -2608,6 +2653,9 @@ func (p *Platform) resolveUserName(openID string) string {
 	}
 	if cached, ok := p.userNameCache.Load(openID); ok {
 		return cached.(string)
+	}
+	if p.client == nil {
+		return openID
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), nameLookupTimeout)
 	defer cancel()
@@ -2626,6 +2674,72 @@ func (p *Platform) resolveUserName(openID string) string {
 	}
 	name := *resp.Data.User.Name
 	p.userNameCache.Store(openID, name)
+	return name
+}
+
+// resolveUserNameInChat resolves a group member's display name via Contact.User.Get
+// first, falling back to paginated Im.ChatMembers.Get when Contact lookup returns
+// empty or falls back to openID (e.g. app without contact read scope). All resolved
+// member_id -> name entries are cached in userNameCache with a per-chat cooldown.
+func (p *Platform) resolveUserNameInChat(chatID, openID string) string {
+	name := p.resolveUserName(openID)
+	if (name != "" && name != openID) || chatID == "" || !isValidFeishuLookupID(openID) || p.client == nil {
+		return name
+	}
+	if last, ok := p.chatMemberNameRefresh.Load(chatID); ok {
+		if time.Since(last.(time.Time)) < chatMemberNameRefreshCooldown {
+			if cached, ok := p.userNameCache.Load(openID); ok {
+				return cached.(string)
+			}
+			return name
+		}
+	}
+	p.chatMemberNameRefresh.Store(chatID, time.Now())
+
+	ctx, cancel := context.WithTimeout(context.Background(), nameLookupTimeout)
+	defer cancel()
+
+	pageToken := ""
+	for page := 0; page < 20; page++ {
+		builder := larkim.NewGetChatMembersReqBuilder().
+			ChatId(chatID).
+			MemberIdType("open_id").
+			PageSize(100)
+		if pageToken != "" {
+			builder.PageToken(pageToken)
+		}
+		resp, err := p.client.Im.ChatMembers.Get(ctx, builder.Build())
+		if err != nil {
+			slog.Warn(p.tag()+": resolve user name via chat members failed", "chat_id", chatID, "open_id", openID, "error", err)
+			break
+		}
+		if resp == nil || !resp.Success() || resp.Data == nil {
+			code := 0
+			if resp != nil {
+				code = resp.Code
+			}
+			slog.Debug(p.tag()+": resolve user name via chat members: no data", "chat_id", chatID, "open_id", openID, "code", code)
+			break
+		}
+		for _, m := range resp.Data.Items {
+			if m == nil || m.MemberId == nil || m.Name == nil {
+				continue
+			}
+			mid := strings.TrimSpace(*m.MemberId)
+			mname := strings.TrimSpace(*m.Name)
+			if mid != "" && mname != "" {
+				p.userNameCache.Store(mid, mname)
+			}
+		}
+		if resp.Data.HasMore == nil || !*resp.Data.HasMore || resp.Data.PageToken == nil || *resp.Data.PageToken == "" {
+			break
+		}
+		pageToken = *resp.Data.PageToken
+	}
+
+	if cached, ok := p.userNameCache.Load(openID); ok {
+		return cached.(string)
+	}
 	return name
 }
 

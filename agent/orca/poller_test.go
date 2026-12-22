@@ -227,3 +227,39 @@ func TestBotPollerConfigAndActivityGates(t *testing.T) {
 		t.Fatalf("disabled: %v %v", w, i)
 	}
 }
+
+func TestBotPollerIsolatedChatNeverSubscribes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &pollFixture{}
+		a := f.agent(t)
+		a.chatSessionMap = map[string]string{"group": "isolated"}
+		group, err := a.StartSession(context.Background(), "isolated")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := group.Send("【决定】[#7] test", "group", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		_ = group.(*Session).CancelTurn()
+		synctest.Wait()
+		if ev := <-group.Events(); ev.Type != core.EventResult || ev.SessionID != "isolated" || f.work != 0 || f.list != 0 || f.show != 0 {
+			t.Fatalf("unexpected routing: %+v %+v", ev, f)
+		}
+		home := startPolling(t, a, context.Background())
+		f.status, f.question = "running", true
+		advance(6 * time.Second)
+		if home.RunningTasks() != 1 || f.show != 1 {
+			t.Fatal("missing home updates")
+		}
+		select {
+		case ev := <-group.Events():
+			t.Fatalf("home event in group: %+v", ev)
+		default:
+		}
+		_ = home.Close()
+		synctest.Wait()
+		if a.poller != nil || !group.Alive() {
+			t.Fatal("isolated chat kept poller running or was shut down")
+		}
+	})
+}

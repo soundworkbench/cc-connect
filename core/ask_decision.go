@@ -25,7 +25,7 @@ func askDecisionRequests(sessionKey string, questions []UserQuestion) []Decision
 		if question == "" {
 			question = strings.TrimSpace(q.Header)
 		}
-		req := DecisionRequest{SessionKey: sessionKey, Question: question, NoDefault: true, Multi: q.MultiSelect}
+		req := DecisionRequest{source: q.DecisionSource, SessionKey: sessionKey, Question: question, NoDefault: true, Multi: q.MultiSelect}
 		var notes []string
 		for _, o := range q.Options {
 			label := strings.TrimSpace(o.Label)

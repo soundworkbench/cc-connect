@@ -16,14 +16,12 @@ type itemRoute struct {
 	Title  string
 }
 
-// itemTracker bridges Orca `needs_you` items into cc-connect's native
-// AskUserQuestion / Decision Card pipeline. When [decision] is enabled in
-// cc-connect, core.Engine converts EventPermissionRequest(AskUserQuestion)
-// into non-blocking Feishu decision cards and later delivers the user's pick
-// back through Session.Send("【决定】[#N] ..."); when [decision] is disabled,
-// core.Engine uses the blocking AskQuestion card and calls RespondPermission.
-// Both paths are handled seamlessly.
+// itemTracker attaches durable source identities to needs-you questions.
+// Tracked decisions bypass foreground chat. Blocking questions still use
+// RespondPermission and older callers may send tagged prompts.
 type itemTracker struct {
+	botID          string
+	instance       string
 	mu             sync.Mutex
 	seenEvent      map[int]string       // itemNumber -> last surfaced eventId
 	pendingReq     map[string]itemRoute // requestID -> route
@@ -31,8 +29,10 @@ type itemTracker struct {
 	questionRoutes map[string]itemRoute // normalized question -> route
 }
 
-func newItemTracker() *itemTracker {
+func newItemTracker(instance, botID string) *itemTracker {
 	return &itemTracker{
+		botID:          botID,
+		instance:       instance,
 		seenEvent:      make(map[int]string),
 		pendingReq:     make(map[string]itemRoute),
 		itemRoutes:     make(map[int]itemRoute),
@@ -68,11 +68,14 @@ func (it *itemTracker) apply(summaries []orcaItem, lookup func(int) *orcaItem, e
 
 	for _, summary := range toFetch {
 		detail := lookup(summary.Number)
-		if detail == nil || detail.Status != "needs_you" {
+		if detail == nil || detail.Status != "needs_you" || detail.Number != summary.Number || (summary.UID != "" && detail.UID != summary.UID) || (detail.Owner.BotID != "" && detail.Owner.BotID != it.botID) {
 			continue
 		}
 		evID := itemEventID(detail)
 		questions := buildUserQuestions(detail)
+		for i := range questions {
+			questions[i].DecisionSource = encodeDecision(itemDecision{Instance: it.instance, Number: detail.Number, UID: detail.UID, Ask: evID, Index: i})
+		}
 
 		it.mu.Lock()
 		if prev, ok := it.seenEvent[detail.Number]; ok && prev == evID {

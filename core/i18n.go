@@ -273,6 +273,16 @@ const (
 	MsgResumeItemTask            MsgKey = "resume_item_task"
 	MsgResumeItemSep             MsgKey = "resume_item_sep"
 	MsgResumeTooOld              MsgKey = "resume_too_old"
+	MsgDecisionSubmitting        MsgKey = "decision_submitting"
+	MsgDecisionAccepted          MsgKey = "decision_accepted"
+	MsgDecisionRunning           MsgKey = "decision_running"
+	MsgDecisionUnknown           MsgKey = "decision_unknown"
+	MsgDecisionUnconfirmed       MsgKey = "decision_unconfirmed"
+	MsgDecisionCompleted         MsgKey = "decision_completed"
+	MsgDecisionCancelled         MsgKey = "decision_cancelled"
+	MsgDecisionFailed            MsgKey = "decision_failed"
+	MsgDecisionRejected          MsgKey = "decision_rejected"
+	MsgDecisionStale             MsgKey = "decision_stale"
 	MsgAskSentAsCards            MsgKey = "ask_sent_as_cards"
 	MsgAskCardsNotSent           MsgKey = "ask_cards_not_sent"
 	MsgTriageSeeCards            MsgKey = "triage_see_cards"
@@ -478,6 +488,7 @@ const (
 	MsgUsageFetchFailed          MsgKey = "usage_fetch_failed"
 	MsgUsageCLIUnavailable       MsgKey = "usage_cli_unavailable"
 	MsgUsageOnboardingIncomplete MsgKey = "usage_onboarding_incomplete"
+	MsgUsageBackendUnsupported   MsgKey = "usage_backend_unsupported"
 	MsgShutdownRetry             MsgKey = "shutdown_retry"
 	MsgShutdownInterrupted       MsgKey = "shutdown_interrupted"
 
@@ -966,6 +977,17 @@ var messages = map[MsgKey]map[Language]string{
 	MsgResumeItemTask:    {LangEnglish: "background task \"%s\"", LangChinese: "后台任务「%s」", LangTraditionalChinese: "背景任務「%s」", LangJapanese: "バックグラウンドタスク「%s」", LangSpanish: "la tarea en segundo plano «%s»"},
 	MsgResumeItemSep:     {LangEnglish: "; ", LangChinese: "；", LangTraditionalChinese: "；", LangJapanese: "、", LangSpanish: "; "},
 	MsgResumeTooOld:      {LangEnglish: "The task from %s was interrupted. Tell me if you want me to pick it up again.", LangChinese: "上次 %s 的任务被中断，需要的话说一声我再继续。", LangTraditionalChinese: "上次 %s 的任務被中斷，需要的話說一聲我再繼續。", LangJapanese: "%s のタスクは中断されました。必要なら声をかけてください。続きをやります。", LangSpanish: "La tarea de las %s se interrumpió. Si quieres que la retome, dímelo."},
+
+	MsgDecisionSubmitting:  {LangEnglish: "Submitting choice…", LangChinese: "正在提交选择…", LangTraditionalChinese: "正在提交選擇…", LangJapanese: "選択を送信中…", LangSpanish: "Enviando la selección…"},
+	MsgDecisionAccepted:    {LangEnglish: "Choice accepted. Tracking the item.", LangChinese: "已受理，正在跟踪事项", LangTraditionalChinese: "已受理，正在追蹤事項", LangJapanese: "受け付けました。進捗を確認中です。", LangSpanish: "Selección aceptada. Siguiendo la tarea."},
+	MsgDecisionRunning:     {LangEnglish: "Still in progress. Tracking continues.", LangChinese: "事项仍在进行，继续跟踪", LangTraditionalChinese: "事項仍在進行，繼續追蹤", LangJapanese: "進行中です。確認を続けます。", LangSpanish: "La tarea sigue en curso. Seguimiento activo."},
+	MsgDecisionUnknown:     {LangEnglish: "Status unverified. Checking again.", LangChinese: "状态待核验，将继续查询", LangTraditionalChinese: "狀態待核實，將繼續查詢", LangJapanese: "状態は未確認です。再確認します。", LangSpanish: "Estado sin verificar. Se volverá a consultar."},
+	MsgDecisionUnconfirmed: {LangEnglish: "Submission unverified. Check before retrying.", LangChinese: "提交结果待核验，请勿重复操作", LangTraditionalChinese: "提交結果待核實，請勿重複操作", LangJapanese: "送信結果は未確認です。再送しないでください。", LangSpanish: "Envío sin confirmar. No repitas la operación."},
+	MsgDecisionCompleted:   {LangEnglish: "Item completed", LangChinese: "事项已完成", LangTraditionalChinese: "事項已完成", LangJapanese: "完了しました", LangSpanish: "Tarea completada"},
+	MsgDecisionCancelled:   {LangEnglish: "Item cancelled", LangChinese: "事项已取消", LangTraditionalChinese: "事項已取消", LangJapanese: "キャンセルされました", LangSpanish: "Tarea cancelada"},
+	MsgDecisionFailed:      {LangEnglish: "Item failed", LangChinese: "事项执行失败", LangTraditionalChinese: "事項執行失敗", LangJapanese: "実行に失敗しました", LangSpanish: "La tarea falló"},
+	MsgDecisionRejected:    {LangEnglish: "Submission failed", LangChinese: "提交失败", LangTraditionalChinese: "提交失敗", LangJapanese: "送信に失敗しました", LangSpanish: "Error de envío"},
+	MsgDecisionStale:       {LangEnglish: "Item changed. Verify this choice manually.", LangChinese: "事项已变更，本次选择待核验", LangTraditionalChinese: "事項已變更，本次選擇待核實", LangJapanese: "項目が変更されました。選択を確認してください。", LangSpanish: "La tarea cambió. Verifica la selección."},
 	MsgAskSentAsCards: {
 		LangEnglish:            "Choice cards were sent; the user's pick will arrive as a new message. End this turn or carry on with other work for now.",
 		LangChinese:            "已发选择卡片，用户点选后会作为新消息到达；先结束本轮或继续别的事。",
@@ -2904,6 +2926,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "命令列首次初始化尚未完成。請先完成目前帳號的互動式初始化，再查詢 /usage；這不代表現有授權失效。",
 		LangJapanese:           "CLI の初期設定が未完了です。/usage の前にこのアカウントの対話式初期設定を完了してください。既存の認証は有効な場合があります。",
 		LangSpanish:            "La configuración inicial del CLI está incompleta. Complétala para esta cuenta antes de usar /usage; la autenticación existente puede seguir siendo válida.",
+	},
+	MsgUsageBackendUnsupported: {
+		LangEnglish:            "Bot %q uses backend engine %q, which does not expose /usage quota directly.",
+		LangChinese:            "当前机器人 %q 使用的底层引擎 %q 暂不直接提供 /usage 额度查询。",
+		LangTraditionalChinese: "目前機器人 %q 使用的底層引擎 %q 暫不直接提供 /usage 額度查詢。",
+		LangJapanese:           "ボット %q のバックエンドエンジン %q は /usage クォータを直接公開していません。",
+		LangSpanish:            "El bot %q usa el motor %q, que no expone directamente la cuota de /usage.",
 	},
 	MsgMemoryAddUsage: {
 		LangEnglish: "Usage:\n" +

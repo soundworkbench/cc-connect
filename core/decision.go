@@ -53,6 +53,7 @@ var decisionZone = time.FixedZone("CST", 8*3600)
 // DecisionRequest is the JSON body for POST /decision and the file read by
 // `cc-connect send --decision`.
 type DecisionRequest struct {
+	source          string
 	Project         string   `json:"project,omitempty"`
 	SessionKey      string   `json:"session_key,omitempty"`
 	Question        string   `json:"question"`
@@ -75,6 +76,8 @@ type DecisionRequest struct {
 
 // Decision is one persisted decision card.
 type Decision struct {
+	Tracking *DecisionTracking `json:"tracking,omitempty"`
+
 	ID         string    `json:"id"`
 	Project    string    `json:"project"`
 	SessionKey string    `json:"session_key"`
@@ -191,7 +194,7 @@ func (s *DecisionStore) saveLocked() error {
 	cutoff := time.Now().Add(-7 * 24 * time.Hour)
 	kept := s.list[:0]
 	for _, d := range s.list {
-		if d.State != decisionPending && d.Delivered && d.ResolvedAt.Before(cutoff) {
+		if d.State != decisionPending && d.Delivered && (d.Tracking == nil || d.Tracking.Finished) && d.ResolvedAt.Before(cutoff) {
 			continue
 		}
 		kept = append(kept, d)
@@ -273,6 +276,10 @@ func (s *DecisionStore) ResolveSet(id string, picks []int, state string) (*Decis
 	}
 	if err := s.saveLocked(); err != nil {
 		slog.Error("decision: persist failed", "id", id, "error", err)
+		if d.Tracking != nil {
+			d.State, d.Chosen, d.ResolvedAt, d.ChosenSet = decisionPending, 0, time.Time{}, nil
+			return nil, false
+		}
 	}
 	c := *d
 	return &c, true
@@ -354,13 +361,18 @@ func (s *DecisionStore) Due(now time.Time) []*Decision {
 	return out
 }
 
-// Undelivered returns copies of resolved decisions not yet handed to the session.
+func (d *Decision) needsDelivery() bool {
+	return d.State != decisionPending && d.State != decisionVoided &&
+		(!d.Delivered || (d.Tracking != nil && !d.Tracking.Finished))
+}
+
+// Undelivered includes submitted operations still awaiting their final card update.
 func (s *DecisionStore) Undelivered() []*Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []*Decision
 	for _, d := range s.list {
-		if d.State != decisionPending && d.State != decisionVoided && !d.Delivered {
+		if d.needsDelivery() {
 			c := *d
 			out = append(out, &c)
 		}
@@ -368,18 +380,40 @@ func (s *DecisionStore) Undelivered() []*Decision {
 	return out
 }
 
-// nextDeadline returns the earliest pending default deadline.
-func (s *DecisionStore) nextDeadline() (time.Time, bool) {
+// Leave the timer disabled for projects with no deadlines or outstanding
+// deliveries. A new card or choice wakes decisionLoop through decisionWake.
+func (e *Engine) nextDecisionWake() <-chan time.Time {
+	s := e.decisions
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var next time.Time
-	found := false
+	retry := time.Now().Add(decisionRetryInterval)
 	for _, d := range s.list {
-		if d.State == decisionPending && d.HasDefault && (!found || d.Deadline.Before(next)) {
-			next, found = d.Deadline, true
+		if d.Project != e.name {
+			continue
+		}
+		var due time.Time
+		switch {
+		case d.State == decisionPending && d.HasDefault:
+			due = d.Deadline
+		case d.needsDelivery():
+			due = retry
+		default:
+			// A normal delivery marks itself delivered before starting. If it
+			// fails it rolls back that mark and needs a retry.
+			if _, busy := e.decisionInflight.Load(d.ID); !busy {
+				continue
+			}
+			due = retry
+		}
+		if next.IsZero() || due.Before(next) {
+			next = due
 		}
 	}
-	return next, found
+	if next.IsZero() {
+		return nil
+	}
+	return time.After(time.Until(next))
 }
 
 func newDecisionID() string {
@@ -623,6 +657,17 @@ func (e *Engine) SendDecisionCard(req DecisionRequest) (string, error) {
 		d.Deadline = d.CreatedAt.Add(time.Duration(mins) * time.Minute)
 	}
 
+	if req.source != "" {
+		key := "source:" + req.source
+		if _, busy := e.decisionInflight.LoadOrStore(key, true); busy {
+			return "", nil
+		}
+		defer e.decisionInflight.Delete(key)
+		if e.decisions.hasDecisionSource(e.name, req.source) {
+			return "", nil
+		}
+		d.Tracking = &DecisionTracking{Source: req.source}
+	}
 	return e.postDecision(d)
 }
 
@@ -642,7 +687,7 @@ func (e *Engine) postDecision(d *Decision) (string, error) {
 	if err := e.waitOutgoing(p); err != nil {
 		return "", err
 	}
-	msgID, err := idSender.SendCardID(e.ctx, replyCtx, e.renderCardForPlatform(p, buildDecisionCard(d)))
+	msgID, err := idSender.SendCardID(e.ctx, replyCtx, e.renderCardForPlatform(p, e.decisionView(d)))
 	if err != nil {
 		return "", err
 	}
@@ -680,13 +725,13 @@ func (e *Engine) handleDecisionTap(args string) *Card {
 	}
 	if d, ok := e.decisions.Resolve(f[0], idx, decisionAnswered); ok {
 		e.wakeDecisions() // delivery runs in the loop so it is retried if the session is not ready
-		return buildDecisionCard(d)
+		return e.decisionCallback(d)
 	}
 	if d := e.decisions.Get(f[0]); d != nil {
 		if d.State == decisionVoided {
 			return &Card{Toast: decisionVoidToast}
 		}
-		return buildDecisionCard(d) // already answered or expired: show how it ended
+		return e.decisionCallback(d) // already answered or expired: show how it ended
 	}
 	cardActionDropped("decision", f[0], "unknown_decision")
 	return nil
@@ -742,7 +787,7 @@ func (e *Engine) handleDecisionForm(args string) *Card {
 	sort.Ints(picks)
 	if d, ok := e.decisions.ResolveSet(id, picks, decisionAnswered); ok {
 		e.wakeDecisions()
-		return buildDecisionCard(d)
+		return e.decisionCallback(d)
 	}
 	d := e.decisions.Get(id)
 	if d == nil {
@@ -755,7 +800,7 @@ func (e *Engine) handleDecisionForm(args string) *Card {
 	case decisionVoided:
 		return &Card{Toast: decisionVoidToast}
 	}
-	return buildDecisionCard(d)
+	return e.decisionCallback(d)
 }
 
 // handleChecklistSubmit takes the ticked rows of a checklist; an empty submit
@@ -766,7 +811,7 @@ func (e *Engine) handleChecklistSubmit(d *Decision, values map[string]any) *Card
 		return &Card{Toast: decisionVoidToast}
 	case decisionPending:
 	default:
-		return buildDecisionCard(d)
+		return e.decisionCallback(d)
 	}
 	var picks []int
 	for i := range d.Options {
@@ -806,27 +851,18 @@ func (e *Engine) handleDecisionAll(args string) *Card {
 	case d.State == decisionVoided:
 		return &Card{Toast: decisionVoidToast}
 	}
-	return buildDecisionCard(d)
+	return e.decisionCallback(d)
 }
 
 func (e *Engine) decisionLoop() {
 	defer close(e.decisionLoopDone)
 	for e.ctx.Err() == nil {
 		e.expireDecisions()
-		wait := decisionRetryInterval
-		if next, ok := e.decisions.nextDeadline(); ok {
-			if d := time.Until(next); d < wait {
-				wait = d
-			}
-		}
-		if wait < 0 {
-			wait = 0
-		}
 		select {
 		case <-e.ctx.Done():
 			return
 		case <-e.decisionWake:
-		case <-time.After(wait):
+		case <-e.nextDecisionWake():
 		}
 	}
 }
@@ -848,6 +884,9 @@ func (e *Engine) expireDecisions() {
 			continue
 		}
 		if _, busy := e.decisionInflight.LoadOrStore(d.ID, true); busy {
+			continue
+		}
+		if e.trackedDecision(d) {
 			continue
 		}
 		// A turn can run for minutes, so deliver off the loop. The decision is
@@ -877,7 +916,7 @@ func (e *Engine) patchDecisionCard(d *Decision) error {
 	if !ok {
 		return fmt.Errorf("platform %s: %w", p.Name(), ErrNotSupported)
 	}
-	if err := patcher.PatchCard(e.ctx, d.MessageID, d.SessionKey, e.renderCardForPlatform(p, buildDecisionCard(d))); err != nil {
+	if err := patcher.PatchCard(e.ctx, d.MessageID, d.SessionKey, e.renderCardForPlatform(p, e.decisionView(d))); err != nil {
 		slog.Warn("decision: card update failed", "id", d.ID, "error", err)
 		return err
 	}

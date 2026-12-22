@@ -24,6 +24,35 @@ func toolStepEvent(progressID, toolName, _ string) core.Event {
 	}
 }
 
+const (
+	maxProgressSummaryRunes = 120
+	maxWorkerStepRunes      = 40
+)
+
+// formatWorkerToolStep formats an active background worker's current tool call
+// into a concise Chinese step line for task cards, e.g. "执行命令：go test ./...".
+func formatWorkerToolStep(toolName, toolInput string) string {
+	_, label := mapOrcaTool(toolName)
+	// Keep a short, public command or relative path. Discard shell syntax,
+	// credential-like arguments and opaque identifiers before truncation.
+	for _, word := range strings.Fields(toolInput) {
+		for _, part := range strings.Split(word, "/") {
+			if part != "" && part != "." && core.SafeProgressLabel(part) == "" {
+				return label
+			}
+		}
+	}
+	input := oneLineClip(toolInput, 28)
+	if input == "" {
+		return label
+	}
+	return oneLineClip(label+"："+input, maxWorkerStepRunes)
+}
+
+func formatProgressText(text string) string {
+	return oneLineClip(text, maxProgressSummaryRunes)
+}
+
 func mapOrcaTool(raw string) (toolName, label string) {
 	name := strings.TrimSpace(raw)
 	lower := strings.ToLower(name)
