@@ -38,6 +38,8 @@ type SessionOrigin struct {
 	ChatID   string
 	ChatType string // ChatTypePrivate, ChatTypeGroup, or "" when unknown
 	Admin    bool   // UserID is in admin_from
+
+	SessionKey string // conversation to answer in when no turn is running
 }
 
 // MemberSessionIsolator is implemented by agents with a shared default session.
@@ -149,6 +151,7 @@ func (e *Engine) completeOrigin(o SessionOrigin, sessionKey string) SessionOrigi
 		o.ChatID = extractChannelID(sessionKey)
 	}
 	o.Admin = e.isAdmin(o.UserID)
+	o.SessionKey = sessionKey
 	if o.ChatType == "" && o.ChatID == extractChannelID(sessionKey) {
 		if meta := e.sessions.GetUserMeta(sessionKey); meta != nil {
 			o.ChatType = meta.ChatType

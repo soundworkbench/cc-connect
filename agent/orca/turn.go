@@ -13,6 +13,7 @@ import (
 type turnWindow struct {
 	prev                []orcaEntry
 	baselined, isolated bool
+	limited             bool // the baseline was truncated by the CLI
 	prompt              string
 	started, open       bool
 	turnID, user        string
