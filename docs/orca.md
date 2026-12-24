@@ -67,6 +67,16 @@ Members may run only `/help`, `/whoami` and `/stop`. Cards answer to admins only
 
 Set `inject_sender = true` on the project to prefix each message with the sender's ID, name, role and chat ID. The bridge writes this header itself, so a header typed into the message body does not change the role.
 
+When Orca cannot be reached at all, a bound member's private message is kept instead (see below). It is sent only after the same checks have passed.
+
+## Keep messages while Orca is offline
+
+Messages typed by people are recorded under `<data_dir>/orca-outbox/` before they are sent. If Orca is unreachable, the sender is told that the message was saved. Once Orca answers again, the bridge sends the messages of each chat in order, one turn at a time, and posts each reply to the original conversation with a quote. This also works after a bridge restart. A message ID is delivered to a chat only once.
+
+If a send was interrupted, the bridge looks for the message in the transcript first. It does not resend when it cannot tell, and asks the sender to check. Scheduled input is not kept.
+
+Set `offline_queue = false` to turn this off. `offline_retry_ms` (default 5000) sets how often Orca is probed while messages are waiting. See [the design and rollback notes](orca-offline-replay-pr.md).
+
 ## Send asynchronous Home Chat replies to the owner
 
 Set `sync_async_replies = true` under `[projects.agent.options]` to forward completed Home Chat replies after worker, mail or automation wakes. The default is `false`. The shared poller uses the same active and idle intervals as Needs-You discovery, even when `sync_needs_you` is off. It can deliver after a restart before the next user message.

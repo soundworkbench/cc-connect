@@ -45,6 +45,8 @@ type Agent struct {
 	readLimit                    int
 	syncNeedsYou                 bool
 	replies                      *replySync
+	outbox                       *outbox   // nil without cc_data_dir or with offline_queue = false
+	replayer                     *replayer // non-nil exactly when outbox is
 	usageBin                     string
 	usageCmd                     []string
 	runnerOverride               cliRunner        // nil in production; set in tests
@@ -193,6 +195,13 @@ func New(opts map[string]any) (core.Agent, error) {
 	if getBool("sync_async_replies", false) {
 		a.replies = newReplySync(dataDir, getStr("cc_project"), botID)
 	}
+	// Without a configured data directory there is no safe place for a ledger:
+	// the relative fallback would be shared by unrelated working directories.
+	if dir := getStr("cc_data_dir"); dir != "" && getBool("offline_queue", true) {
+		if a.outbox = openOutbox(dir, getStr("cc_project"), botID); a.outbox != nil {
+			a.replayer = newReplayer(a, millis("offline_retry_ms", defaultOfflineRetryMs))
+		}
+	}
 	return a, nil
 }
 
@@ -304,6 +313,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		return nil, err
 	}
 	s := newSession(ctx, a, id)
+	if origin, known := core.SessionOriginFrom(ctx); known {
+		s.origin = &origin
+	}
 	if private {
 		// Not a Home session: no poller, so no decision cards or worker progress.
 		s.private = true
@@ -335,6 +347,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 }
 
 func (a *Agent) Stop() error {
+	a.replayer.stop()
 	a.mu.Lock()
 	var watcher *botPoller
 	if a.pushReply != nil {
@@ -363,6 +376,8 @@ var (
 	_ core.InitialSessionIDResolver = (*Agent)(nil)
 	_ core.MemberSessionIsolator    = (*Agent)(nil)
 	_ core.SenderNamer              = (*Agent)(nil)
+	_ core.DeferredReplySource      = (*Agent)(nil)
+	_ core.TurnOriginSetter         = (*Session)(nil)
 	_ core.AgentSessionSteerer      = (*Session)(nil)
 	_ core.AgentSessionCanceller    = (*Session)(nil)
 	_ core.PermissionApprovalAll    = (*Session)(nil)
@@ -480,9 +495,12 @@ type Session struct {
 	client *orcaClient
 	poller *botPoller
 
+	parent context.Context // done on shutdown, but not on Close
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	origin     *core.SessionOrigin // who the session was started for, if known
+	automated  atomic.Bool         // the next Send was not typed by a person
 	isHomeChat bool
 	private    bool         // a member's own session, re-verified before every send
 	chatID     atomic.Value // string
@@ -515,6 +533,7 @@ func newSession(parent context.Context, a *Agent, initialChatID string) *Session
 	s := &Session{
 		agent:   a,
 		client:  a.client(),
+		parent:  parent,
 		ctx:     ctx,
 		cancel:  cancel,
 		events:  make(chan core.Event, 256),
@@ -697,16 +716,25 @@ func (s *Session) buildSendRequest(prompt, messageID string, images []core.Image
 }
 
 // Send delivers a user message (plus optional images/files) to the Orca bot
-// and starts polling the bot's chat transcript until the turn settles.
+// and starts polling the bot's chat transcript until the turn settles. While
+// Orca is unreachable a person's message is kept in the outbox instead.
 func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if !s.Alive() {
 		return errors.New("orca: session closed")
 	}
+	if s.agent.outbox != nil && messageID != "" && !s.automated.Load() {
+		return s.sendKept(prompt, messageID, images, files)
+	}
 	if err := s.verifyPrivate(); err != nil {
 		return err
 	}
-
 	req, targetChatID := s.buildSendRequest(prompt, messageID, images, files, s.CurrentSessionID())
+	return s.deliver(req, targetChatID, nil)
+}
+
+// deliver sends one prepared request and starts its turn. With a record, the
+// send is journaled and errOrcaOffline means that the record must be retried.
+func (s *Session) deliver(req sendMessageReq, targetChatID string, rec *outboxRecord) error {
 	if req.ItemNumber > 0 {
 		req.Body = s.withDecisionSync(req.Body, req.ItemNumber)
 	}
@@ -731,20 +759,31 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		if !s.isHomeChat {
 			return errors.New("orca: non-home session has no bound chat ID")
 		}
-		if homeID, err := s.client.findHomeChat(s.ctx, s.agent.botID); err == nil && homeID != "" {
+		homeID, err := s.client.findHomeChat(s.ctx, s.agent.botID)
+		if err == nil && homeID != "" {
 			targetChatID = homeID
 			s.chatID.Store(homeID)
+		} else if rec != nil && s.ctx.Err() == nil && unreachable(err) {
+			return fmt.Errorf("%w: %w", errOrcaOffline, err)
 		}
 	}
 	if targetChatID != "" {
 		if snap, err := s.client.readSession(s.ctx, targetChatID, s.agent.readLimit); err == nil && snap != nil {
 			window.prev = snap.Entries
 			window.baselined = true
+			window.limited = snap.Limited
 			if replies != nil {
 				s.agent.syncBeforeSend(targetChatID, snap)
 			}
 		} else if err != nil {
 			slog.Warn("orca: baseline read failed before send", "chat", targetChatID, "error", err)
+			// One failed read does not prove an outage. Nothing was sent yet,
+			// so a second failure makes it safe to keep the message.
+			if rec != nil && unreachable(err) {
+				if _, err := s.client.listChats(s.ctx, s.agent.botID); s.ctx.Err() == nil && unreachable(err) {
+					return fmt.Errorf("%w: %w", errOrcaOffline, err)
+				}
+			}
 		}
 	}
 
@@ -753,8 +792,21 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	if req.ItemNumber == 0 {
 		req.ChatID = targetChatID
 	}
+	if rec != nil {
+		if err := s.agent.outbox.begin(rec, targetChatID, window, s.agent.readLimit); err != nil {
+			return fmt.Errorf("%w: cannot journal the send: %w", errOrcaOffline, err)
+		}
+	}
 	if err := s.sendRequest(req); err != nil {
-		return err
+		if rec == nil {
+			return err
+		}
+		if err := s.confirmSend(rec, targetChatID, err); err != nil {
+			return err
+		}
+	}
+	if rec != nil {
+		s.agent.outbox.finish(rec)
 	}
 	s.hasSent.Store(true)
 	s.poller.notify()
@@ -766,7 +818,16 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 			s.chatID.Store(targetChatID)
 		}
 	}
+	if err := s.startTurn(targetChatID, window, replies); err != nil {
+		return err
+	}
+	replies = nil // the turn goroutine now owns the reservation
+	return nil
+}
 
+// startTurn polls the turn of a delivered message. On success it owns the
+// reply reservation.
+func (s *Session) startTurn(targetChatID string, window *turnWindow, reservation *replySync) error {
 	s.closeMu.Lock()
 	if s.closed.Load() {
 		s.closeMu.Unlock()
@@ -790,8 +851,6 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	s.wg.Add(1)
 	s.closeMu.Unlock()
 
-	reservation := replies
-	replies = nil // the turn goroutine now owns the reservation
 	go func() {
 		defer s.wg.Done()
 		defer close(turnDone)
@@ -843,6 +902,16 @@ func (s *Session) Steer(prompt, messageID string, images []core.ImageAttachment,
 	if !active {
 		return false, nil
 	}
+	kept := s.agent.outbox != nil && messageID != ""
+	if kept {
+		known, waiting := s.agent.outbox.lookup(messageID, s.CurrentSessionID(), s.isHomeChat)
+		if known {
+			return true, nil // redelivered by the platform
+		}
+		if waiting {
+			return false, nil // must not overtake kept messages
+		}
+	}
 	// Leave a refused message to the queue, whose Send reports the reason.
 	if s.verifyPrivate() != nil {
 		return false, nil
@@ -873,6 +942,9 @@ func (s *Session) Steer(prompt, messageID string, images []core.ImageAttachment,
 		return false, nil
 	}
 
+	if kept {
+		s.agent.outbox.recordSent(messageID, targetChatID, s.isHomeChat)
+	}
 	s.poller.notify()
 	reqID := res.requestID()
 	if reqID == "" {

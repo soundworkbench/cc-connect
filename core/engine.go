@@ -1621,6 +1621,7 @@ func (e *Engine) Start() error {
 	}
 
 	e.startAsyncReplies()
+	e.startDeferredReplies()
 	e.startObserver()
 	return nil
 }

@@ -2,6 +2,7 @@ package orca
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -88,7 +89,13 @@ func (a *Agent) authorizeStart(ctx context.Context, id string) (private bool, er
 	if !a.isUserSessionID(id) {
 		return false, nil
 	}
-	return true, a.verifyPrivateSession(ctx, a.client(), id)
+	err = a.verifyPrivateSession(ctx, a.client(), id)
+	if known && a.outbox != nil && errors.Is(err, errOrcaOffline) {
+		// The binding is configured and exclusive. Until the session has been
+		// verified, which precedes every send, it can only keep messages.
+		return true, nil
+	}
+	return true, err
 }
 
 // verifyPrivateSession fails unless the bot currently lists the session as open
@@ -97,6 +104,9 @@ func (a *Agent) verifyPrivateSession(ctx context.Context, c *orcaClient, id stri
 	chats, err := c.listChats(ctx, a.botID)
 	if err != nil {
 		slog.Warn("orca: cannot verify a member session", "bot", a.botID, "error", err)
+		if ctx.Err() == nil && unreachable(err) {
+			return fmt.Errorf("%w: chat lookup failed: %w", core.ErrSessionNotProvisioned, errOrcaOffline)
+		}
 		return fmt.Errorf("%w: chat lookup failed", core.ErrSessionNotProvisioned)
 	}
 	for _, ch := range chats {
