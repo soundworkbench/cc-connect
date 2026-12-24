@@ -488,6 +488,7 @@ type PermissionResult struct {
 	Behavior     string         `json:"behavior"`               // "allow" or "deny"
 	UpdatedInput map[string]any `json:"updatedInput,omitempty"` // echoed back for allow
 	Message      string         `json:"message,omitempty"`      // reason for deny
+	Actor        *DecisionActor `json:"-"`                      // who answered, when known
 }
 
 // UserInputSteerer delivers an answer to a non-blocking question while the agent

@@ -684,6 +684,7 @@ const (
 	MsgBannedWordBlocked MsgKey = "banned_word_blocked"
 	MsgCommandDisabled   MsgKey = "command_disabled"
 	MsgAdminRequired     MsgKey = "admin_required"
+	MsgCardAdminOnly     MsgKey = "card_admin_only"
 	MsgRateLimited       MsgKey = "rate_limited"
 	MsgPsSent            MsgKey = "ps_sent"
 	MsgPsSendFailed      MsgKey = "ps_send_failed"
@@ -3951,6 +3952,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "🚫 命令 `%s` 在當前專案中已被停用。",
 		LangJapanese:           "🚫 コマンド `%s` はこのプロジェクトで無効化されています。",
 		LangSpanish:            "🚫 El comando `%s` está deshabilitado para este proyecto.",
+	},
+	MsgCardAdminOnly: {
+		LangEnglish:            "🔒 Only an administrator can use this card.",
+		LangChinese:            "🔒 仅管理员可以操作这张卡片。",
+		LangTraditionalChinese: "🔒 僅管理員可以操作這張卡片。",
+		LangJapanese:           "🔒 このカードを操作できるのは管理者のみです。",
+		LangSpanish:            "🔒 Solo un administrador puede usar esta tarjeta.",
 	},
 	MsgAdminRequired: {
 		LangEnglish:            "🔒 Command `%s` requires admin privilege. Set `admin_from` in config to authorize users.",

@@ -440,6 +440,8 @@ func retryableInput(msg *Message) *Message {
 		SessionKey:       msg.SessionKey,
 		Platform:         msg.Platform,
 		ChannelID:        msg.ChannelID,
+		ChatID:           msg.ChatID,
+		ChatType:         msg.ChatType,
 		UserID:           msg.UserID,
 		UserName:         msg.UserName,
 		ChatName:         msg.ChatName,

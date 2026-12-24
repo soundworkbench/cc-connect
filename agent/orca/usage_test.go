@@ -513,6 +513,7 @@ func TestEngineCmdUsage_OrcaCardAndText(t *testing.T) {
 	cardPlat := &usageTestCardPlatform{}
 	engCard := core.NewEngine("partner", a, []core.Platform{cardPlat}, filepath.Join(t.TempDir(), "sessions.json"), core.LangChinese)
 	defer engCard.Stop()
+	engCard.SetAdminFrom("user1")
 
 	engCard.ReceiveMessage(cardPlat, &core.Message{
 		SessionKey: "feishu:chat1:user1",
@@ -556,6 +557,7 @@ func TestEngineCmdUsage_OrcaCardAndText(t *testing.T) {
 	textPlat := &usageTestPlatform{}
 	engText := core.NewEngine("partner-text", a, []core.Platform{textPlat}, filepath.Join(t.TempDir(), "sessions.json"), core.LangChinese)
 	defer engText.Stop()
+	engText.SetAdminFrom("user1")
 
 	engText.ReceiveMessage(textPlat, &core.Message{
 		SessionKey: "feishu:chat2:user1",

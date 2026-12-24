@@ -426,6 +426,8 @@ type Message struct {
 	MessageID    string // platform message ID for tracing
 	Recalled     bool   // true for platform message recall/delete events targeting MessageID
 	ChannelID    string
+	ChatID       string // where the event really came from; SessionKey may have been read from a card
+	ChatType     string // ChatTypePrivate, ChatTypeGroup, or "" when unknown
 	UserID       string
 	UserName     string
 	ChatName     string // human-readable chat/group name (optional)

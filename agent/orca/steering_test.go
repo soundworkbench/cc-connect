@@ -154,6 +154,7 @@ func TestMidTurnSteerMergedIntoTurn1(t *testing.T) {
 	p := &engineStubPlatform{}
 	dataDir := t.TempDir()
 	eng := core.NewEngine("partner-orca-steer", ag, []core.Platform{p}, filepath.Join(dataDir, "sessions.json"), core.LangChinese)
+	eng.SetAdminFrom("ou_1")
 	eng.SetDisplayConfig(core.DisplayCfg{Mode: "quiet", ProgressHistory: "append", HideAgentFooter: true})
 	eng.SetStreamPreviewCfg(core.ProductStreamPreviewCfg())
 	t.Cleanup(func() { _ = eng.Stop() })
