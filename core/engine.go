@@ -4913,7 +4913,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 			switch event.Type {
 			case EventText, EventProgress:
-				if event.Content != "" {
+				if !event.PreviewOnly && event.Content != "" {
 					textParts = append(textParts, event.Content)
 				}
 
@@ -5273,6 +5273,7 @@ func (e *Engine) processTurnEvents(automated bool, state *interactiveState, sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
+	var draftText string
 	triggerAutoCompress := false
 	pendingSend := sendDone
 
@@ -5832,10 +5833,13 @@ func (e *Engine) processTurnEvents(automated bool, state *interactiveState, sess
 		case EventToolUse:
 			toolCount++
 			if thinkingProcessPreview && sp.segmented != nil {
-				if partialText != "" && !couldBeSilentPrefix(partialText) {
-					sp.appendProgressEvent(Event{Type: EventProgress}, strings.NewReplacer("\r", " ", "\n", " ").Replace(partialText))
+				if draftText != "" && !couldBeSilentPrefix(draftText) {
+					sp.appendProgressEvent(Event{Type: EventProgress, PreviewOnly: true}, draftText)
 				}
-				partialText = ""
+				if partialText != "" && !couldBeSilentPrefix(partialText) {
+					sp.appendProgressEvent(Event{Type: EventProgress}, partialText)
+				}
+				partialText, draftText = "", ""
 				sp.streamReplace("")
 				sp.appendProgressEvent(event, publicToolProgress(event))
 				break
@@ -6083,6 +6087,12 @@ func (e *Engine) processTurnEvents(automated bool, state *interactiveState, sess
 			}
 
 		case EventProgress:
+			if event.PreviewOnly {
+				draftText = ""
+				if !thinkingProcessPreview {
+					break
+				}
+			}
 			// Public work summaries are independent of the private-thinking
 			// switch. Other display modes retain ordinary text behavior.
 			if thinkingProcessPreview {
@@ -6109,6 +6119,17 @@ func (e *Engine) processTurnEvents(automated bool, state *interactiveState, sess
 			content := event.Content
 			if e.display.HideAgentFooter {
 				content = stripAgentFooterLines(content)
+			}
+			// Some backends only commit a reply at EventResult. Keep their
+			// drafts out of segment flushes, silent detection and textParts.
+			if event.PreviewOnly {
+				if thinkingProcessPreview && sp.segmented != nil {
+					draftText += content
+					if !couldBeSilentPrefix(draftText) {
+						sp.streamReplace(draftText)
+					}
+				}
+				break
 			}
 			if content != "" && !isEllipsisOnly(content) {
 				// Pre-compute silentHold transition including this chunk so the
@@ -6972,7 +6993,7 @@ func (e *Engine) processTurnEvents(automated bool, state *interactiveState, sess
 				// content. Same risk for partialText/toolSteps leaking across turns.
 				cardMessageID = nil
 				toolSteps = nil
-				partialText = ""
+				partialText, draftText = "", ""
 				lastRichCardUpdate = time.Time{}
 				lastRichCardLen = 0
 				queuedRenderer := func(content string) string {
@@ -11509,7 +11530,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 
 		switch event.Type {
 		case EventText, EventProgress:
-			if !auto && event.Content != "" {
+			if !auto && !event.PreviewOnly && event.Content != "" {
 				textParts = append(textParts, event.Content)
 			}
 		case EventToolResult:
@@ -16322,7 +16343,7 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	for event := range agentSession.Events() {
 		switch event.Type {
 		case EventText, EventProgress:
-			if event.Content != "" {
+			if !event.PreviewOnly && event.Content != "" {
 				textParts = append(textParts, event.Content)
 			}
 			if event.SessionID != "" {

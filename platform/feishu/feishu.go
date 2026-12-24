@@ -7609,7 +7609,6 @@ func optimizeFeishuCardMarkdown(text string) string {
 		protected = regexp.MustCompile(`(?m)^#{2,6} (.+)$`).ReplaceAllString(protected, "##### $1")
 		protected = regexp.MustCompile(`(?m)^# (.+)$`).ReplaceAllString(protected, "#### $1")
 	}
-	protected = regexp.MustCompile(`\n{3,}`).ReplaceAllString(protected, "\n\n")
 	return restoreFencedCodeBlocks(protected, blocks)
 }
 

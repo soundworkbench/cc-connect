@@ -276,3 +276,20 @@ func TestMergeProgressPublicToolSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestSegmentedProgressMergePreservesMarkdown(t *testing.T) {
+	for _, tool := range []bool{false, true} {
+		p := &stepListPlatform{cujSegmentedPlatform: cujSegmentedPlatform{stubPlatformEngine{n: "segmented"}}}
+		body := strings.Repeat("**检查**\n\n- one\n- two\n", 26) + "end"
+		events := []Event{{Type: EventText, Content: body}, {Type: EventToolUse, ToolName: "Read"}, {Type: EventResult, Content: "完成", Done: true}}
+		if tool {
+			events = events[1:]
+			events[0].Metadata = map[string]any{"public_tool_progress": body}
+		}
+		runStepListEngineTurn(t, p, events...)
+		got := strings.Join(p.getSent(), "")
+		if !strings.Contains(got, body+"\n\n完成") {
+			t.Fatalf("tool=%v: multiline progress changed: %q", tool, got)
+		}
+	}
+}

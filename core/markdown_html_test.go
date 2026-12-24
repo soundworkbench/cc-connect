@@ -657,7 +657,7 @@ func TestMarkdownToSimpleHTML_Wikilink(t *testing.T) {
 	}{
 		{"simple wikilink", "see [[MyPage]]", "MyPage"},
 		{"wikilink with display text", "see [[MyPage|Display Text]]", "Display Text"},
-		{"wikilink escapes html", "see [[Page<script>]]", "Page&lt;script&gt;"},  // escapeHTML in step 3 handles this
+		{"wikilink escapes html", "see [[Page<script>]]", "Page&lt;script&gt;"}, // escapeHTML in step 3 handles this
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -812,5 +812,23 @@ func TestMarkdownToSimpleHTML_TableColonAlignment(t *testing.T) {
 	}
 	if !strings.Contains(out, "Directory") || !strings.Contains(out, "Binaries") {
 		t.Fatalf("expected table cells, got %q", out)
+	}
+}
+
+func TestSplitMessageCodeFenceAware_PreservesBoundaryNewlines(t *testing.T) {
+	for _, text := range []string{
+		strings.Repeat("a", 4000) + "\n\nsecond",
+		strings.Repeat("短句\n\n**bold**\n- `code`\n", 400) + "end",
+		strings.Repeat("a", 3998) + "\n\n\nmore",
+	} {
+		chunks := SplitMessageCodeFenceAware(text, 4000)
+		if len(chunks) < 2 || strings.Join(chunks, "") != text {
+			t.Fatalf("boundary changed: %d chunks", len(chunks))
+		}
+		for _, chunk := range chunks {
+			if len([]rune(chunk)) > 4000 || chunk == "" {
+				t.Fatalf("invalid chunk length %d", len([]rune(chunk)))
+			}
+		}
 	}
 }

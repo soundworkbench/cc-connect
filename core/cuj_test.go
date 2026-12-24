@@ -3490,6 +3490,7 @@ func TestCUJ_P2P2_ModelChangeIsLocalAndPersistent(t *testing.T) {
 // Three user requests share a live session; requests 2 and 3 arrive while the
 // first is busy. Every final answer must precede its own recall, including queued turns.
 func TestCUJ_PR1_PreviewRecallAfterQueuedAnswers(t *testing.T) {
+	t.Run("preview_only_across_tools", testPreviewOnlyAcrossTools)
 	p := &finalOrderPlatform{failDeletes: 1}
 	s := &queuedLifecycleSession{cujAgentSession: newCUJAgentSession(), sent: make(chan string, 3)}
 	e := newFinalOrderEngine(t, p, &controllableAgent{nextSession: s})
@@ -4189,5 +4190,42 @@ func TestCUJ_Decision1_ChatContinuesWhileChoiceRuns(t *testing.T) {
 	wait(func() bool { return strings.Contains(strings.Join(p.getSent(), " "), "answer to followup") })
 	if strings.Contains(strings.Join(p.getSent(), " "), "【决定】") {
 		t.Fatal("choice was also sent as a chat turn")
+	}
+}
+
+func testPreviewOnlyAcrossTools(t *testing.T) {
+	p := &stepListPlatform{cujSegmentedPlatform: cujSegmentedPlatform{stubPlatformEngine{n: "segmented"}}}
+	s := &queuedLifecycleSession{cujAgentSession: newCUJAgentSession(), sent: make(chan string, 3)}
+	e := NewEngine("segmented", &controllableAgent{nextSession: s}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangChinese)
+	t.Cleanup(func() { _ = e.Stop() })
+	cfg := DefaultStreamPreviewCfg()
+	cfg.Segmented, cfg.StepList = true, true
+	e.SetStreamPreviewCfg(cfg)
+	key := "segmented:user"
+	var want string
+	for i, body := range []string{"first\n\n- one", "NO_REPLY", strings.Repeat("**result**\n\n- item\n", 240) + "done"} {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "user", MessageID: fmt.Sprint(i), Content: fmt.Sprintf("request %d", i), ReplyCtx: "ctx"})
+		select {
+		case <-s.sent:
+		case <-time.After(3 * time.Second):
+			t.Fatal("prompt missing")
+		}
+		s.events <- Event{Type: EventText, PreviewOnly: true, Content: strings.Repeat("draft\n", 90)}
+		s.events <- Event{Type: EventToolUse, ToolName: "Read"}
+		s.events <- Event{Type: EventText, PreviewOnly: true, Content: body}
+		s.events <- Event{Type: EventResult, Done: true, Content: body}
+		deadline := time.Now().Add(3 * time.Second)
+		for e.sessions.GetOrCreateActive(key).Busy() {
+			if time.Now().After(deadline) {
+				t.Fatal("turn hung")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if body != "NO_REPLY" {
+			want += body
+		}
+		if got := strings.Join(p.getSent(), ""); got != want {
+			t.Fatalf("turn %d: got %d bytes, want %d", i, len(got), len(want))
+		}
 	}
 }

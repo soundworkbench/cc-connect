@@ -21,6 +21,7 @@ type replySync struct {
 	generation                uint64
 	homeID, dir, path, cursor string
 	dirty                     bool
+	acknowledged              map[string]bool
 }
 
 func newReplySync(dataDir, project, bot string) *replySync {
@@ -28,11 +29,16 @@ func newReplySync(dataDir, project, bot string) *replySync {
 	return &replySync{dir: filepath.Join(dataDir, "orca-replies", fmt.Sprintf("%x", scope))}
 }
 
-func (r *replySync) begin() {
+func (r *replySync) begin(chat string, homeSession bool) bool {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	// A scheduled session can be bound directly to the verified Home Chat.
+	if !homeSession && (r.homeID == "" || chat != r.homeID) {
+		return false
+	}
 	r.active++
 	r.generation++
-	r.mu.Unlock()
+	return true
 }
 
 func (r *replySync) end() {
@@ -91,13 +97,32 @@ func (a *Agent) syncBeforeSend(chat string, snap *orcaReadResult) {
 	}
 }
 
-func (r *replySync) foreground(chat string, snap *orcaReadResult) {
-	if snap.OrcaSessionID != "" && snap.OrcaSessionID != chat {
-		return
-	}
+// Only acknowledge replies actually owned by a foreground poller. Leave
+// intervening wakes for the single background reader, even when two sends
+// finish in the opposite order from their entries in the transcript.
+func (r *replySync) foreground(chat string, snap *orcaReadResult, cursors []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.consume(chat, snap, nil)
+	if r.homeID != "" && chat != r.homeID {
+		return
+	}
+	if r.acknowledged == nil {
+		r.acknowledged = make(map[string]bool)
+	}
+	for _, cursor := range cursors {
+		r.acknowledged[cursor] = true
+	}
+	if r.active == 1 {
+		r.consume(chat, snap, nil)
+	}
+}
+
+func replyCursor(turn, user string, last orcaEntry) string {
+	key := turn + "\x00" + transcriptID(last.ID)
+	if key == "\x00" {
+		key = user + "\x00" + last.Text
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 }
 
 type homeReply struct {
@@ -115,22 +140,11 @@ func homeReplies(snap *orcaReadResult) []homeReply {
 		if last == nil || (last.State != "" && !isDoneState(strings.ToLower(strings.TrimSpace(last.State)))) {
 			return
 		}
-		id := string(last.ID)
-		if id == "null" {
-			id = ""
-		}
-		key := turn + "\x00" + id
-		if key == "\x00" {
-			key = user + "\x00" + last.Text
-		}
-		replies = append(replies, homeReply{fmt.Sprintf("%x", sha256.Sum256([]byte(key))), last.Text})
+		replies = append(replies, homeReply{replyCursor(turn, user, *last), last.Text})
 	}
 	for i := range snap.Entries {
 		e := &snap.Entries[i]
-		id := string(e.TurnID)
-		if id == "null" {
-			id = ""
-		}
+		id := transcriptID(e.TurnID)
 		if (e.Kind == "message" && e.Role == "user") || (id != "" && turn != "" && id != turn) {
 			flush()
 			last, user, turn = nil, "", ""
@@ -175,10 +189,10 @@ func (r *replySync) consume(chat string, snap *orcaReadResult, push func(string)
 		return
 	}
 	replies := homeReplies(snap)
-	if push == nil || r.cursor == "" {
+	if r.cursor == "" {
 		if len(replies) > 0 {
 			r.advance(replies[len(replies)-1].cursor)
-		} else if r.cursor == "" {
+		} else {
 			r.advance(emptyCursor)
 		}
 		return
@@ -199,11 +213,23 @@ func (r *replySync) consume(chat string, snap *orcaReadResult, push func(string)
 		}
 	}
 	for _, reply := range replies[start:] {
+		if r.acknowledged[reply.cursor] {
+			r.advance(reply.cursor)
+			delete(r.acknowledged, reply.cursor)
+			continue
+		}
+		if push == nil {
+			return
+		}
 		if err := push(reply.text); err != nil {
 			slog.Warn("orca: async owner reply delivery failed")
 			return
 		}
 		r.advance(reply.cursor)
+	}
+	if push != nil {
+		// Older acknowledgements have fallen out of the read window.
+		clear(r.acknowledged)
 	}
 }
 

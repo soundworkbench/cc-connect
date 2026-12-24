@@ -33,8 +33,15 @@ func (d DisplayCfg) toolProgressLimit() int {
 
 // Only approved public descriptions can supply text. ToolInput is never read:
 // it may contain commands, paths, arguments or credentials from any agent.
-func publicToolProgress(event Event) string {
+func publicToolDescription(event Event) string {
 	if text, ok := event.Metadata["public_tool_progress"].(string); ok && strings.ContainsFunc(text, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+		return text
+	}
+	return ""
+}
+
+func publicToolProgress(event Event) string {
+	if text := publicToolDescription(event); text != "" {
 		// A progress entry occupies one row even for a multiline description.
 		return strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(text)
 	}
@@ -229,8 +236,17 @@ func (sp *streamPreview) appendProgressEvent(event Event, text string) {
 	}
 	sp.progressSeen[key] = struct{}{}
 	// Retain the original public segment before card size limits split/fold it.
-	if sp.mergeCfg.Enabled && substantiveProgress(text, sp.mergeCfg) {
-		sp.substantiveProgress = append(sp.substantiveProgress, text)
+	if sp.mergeCfg.Enabled && !event.PreviewOnly {
+		original := text
+		if event.Type == EventToolUse {
+			if raw := publicToolDescription(event); raw != "" {
+				original, _ = stripTrailingSilent(raw)
+				original = strings.TrimSpace(original)
+			}
+		}
+		if substantiveProgress(original, sp.mergeCfg) {
+			sp.substantiveProgress = append(sp.substantiveProgress, original)
+		}
 	}
 	if sp.segmented != nil {
 		if event.Type == EventToolUse {

@@ -111,6 +111,21 @@ func mapOrcaTool(raw string) (toolName, label string) {
 // Tool state transitions ("running" -> "completed") intentionally share the
 // same key so one tool call emits one StepList row.
 func entryKey(e orcaEntry) string {
+	return entryIdentity(e) + entryContentKey(e)
+}
+
+func transcriptID(raw []byte) string {
+	if string(raw) == "null" || string(raw) == `""` {
+		return ""
+	}
+	return string(raw)
+}
+
+func entryIdentity(e orcaEntry) string {
+	return transcriptID(e.TurnID) + "\x00" + transcriptID(e.ID) + "\x00"
+}
+
+func entryContentKey(e orcaEntry) string {
 	switch e.Kind {
 	case "tool":
 		return "tool:" + strings.TrimSpace(e.Name)
@@ -165,6 +180,7 @@ func diffEntries(prev, cur []orcaEntry) (deltaText string, updatedFull string, a
 			}
 			cand := cur[k-1]
 			if cand.Kind == "message" && cand.Role == "assistant" &&
+				entryIdentity(cand) == entryIdentity(lastPrev) &&
 				len(cand.Text) > len(lastPrev.Text) &&
 				strings.HasPrefix(cand.Text, lastPrev.Text) {
 				return cand.Text[len(lastPrev.Text):], cand.Text, cur[k:]
@@ -172,8 +188,9 @@ func diffEntries(prev, cur []orcaEntry) (deltaText string, updatedFull string, a
 		}
 	}
 
-	// No overlap at all (e.g. >limit entries arrived between polls).
-	return "", "", cur
+	// A nil suffix signals a gap. Only the caller can establish ownership
+	// of an entry after a gap, using the submitted prompt or bound turn ID.
+	return "", "", nil
 }
 
 func equalStrings(a, b []string) bool {

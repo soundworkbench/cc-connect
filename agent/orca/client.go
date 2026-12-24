@@ -23,6 +23,7 @@ const (
 	defaultWorkPollMs     = 2000
 	defaultItemPollMs     = 3000
 	defaultReadLimit      = 50
+	maxReadLimit          = 100
 	defaultWaitSliceSec   = 10
 	maxAgentSendArgBytes  = 100 * 1024
 	defaultCLITimeout     = 20 * time.Second
@@ -348,8 +349,8 @@ func (c *orcaClient) readSession(ctx context.Context, sessionID string, limit in
 	if limit <= 0 {
 		limit = defaultReadLimit
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > maxReadLimit {
+		limit = maxReadLimit
 	}
 	ref := sessionID
 	if !strings.HasPrefix(ref, "orca_session_id:") {
@@ -362,6 +363,9 @@ func (c *orcaClient) readSession(ctx context.Context, sessionID string, limit in
 	var res orcaReadResult
 	if err := decodeOrcaResult(raw, &res); err != nil {
 		return nil, err
+	}
+	if res.OrcaSessionID != "" && strings.TrimPrefix(res.OrcaSessionID, "orca_session_id:") != strings.TrimPrefix(sessionID, "orca_session_id:") {
+		return nil, errors.New("orca: transcript belongs to another chat")
 	}
 	return &res, nil
 }

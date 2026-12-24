@@ -528,6 +528,7 @@ type UserQuestionOption struct {
 type Event struct {
 	ProgressID               string // stable source event/item ID; never displayed
 	Type                     EventType
+	PreviewOnly              bool // provisional text/progress, never part of the answer or history
 	Content                  string
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
 	ToolInput                string         // human-readable summary of tool input
