@@ -381,13 +381,18 @@ type steerTracker struct {
 	fallbackSawUser bool
 	settledSeq      uint64
 	notify          chan struct{}
+	superseded      chan struct{} // closed once a newer Send owns the event stream
+	supersedeOnce   sync.Once
 }
 
 func newSteerTracker() *steerTracker {
 	return &steerTracker{
-		notify: make(chan struct{}, 1),
+		notify:     make(chan struct{}, 1),
+		superseded: make(chan struct{}),
 	}
 }
+
+func (t *steerTracker) supersede() { t.supersedeOnce.Do(func() { close(t.superseded) }) }
 
 func (t *steerTracker) signal() {
 	select {
@@ -496,6 +501,7 @@ type Session struct {
 	turnCtx    context.Context
 	activeTurn *steerTracker
 	turnCancel context.CancelFunc
+	turnDone   chan struct{} // closed when the latest turn poller has exited
 	turnSeq    atomic.Uint64
 	toolSeq    atomic.Uint64
 	hasSent    atomic.Bool
@@ -572,6 +578,47 @@ func (s *Session) HasBackgroundWork() bool             { return s.Alive() && s.w
 func (s *Session) emit(ev core.Event) {
 	select {
 	case s.events <- ev:
+	case <-s.ctx.Done():
+	}
+}
+
+// emitTurn delivers an event of one foreground turn. Events carry no turn ID,
+// so anything a replaced turn still emits would be taken for the new answer.
+func (s *Session) emitTurn(turn *steerTracker, ev core.Event) {
+	select {
+	case <-turn.superseded:
+		return
+	default:
+	}
+	select {
+	case s.events <- ev:
+	case <-turn.superseded:
+	case <-s.ctx.Done():
+	}
+}
+
+// Called under turnMu.
+func (s *Session) retireTurnLocked() {
+	if s.activeTurn != nil {
+		s.activeTurn.supersede()
+	}
+	if s.turnCancel != nil {
+		s.turnCancel()
+	}
+}
+
+// retireTurn silences a turn poller that is still winding down and waits for
+// it, so that nothing of it can follow the next prompt.
+func (s *Session) retireTurn() {
+	s.turnMu.Lock()
+	s.retireTurnLocked()
+	done := s.turnDone
+	s.turnMu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
 	case <-s.ctx.Done():
 	}
 }
@@ -664,6 +711,8 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		req.Body = s.withDecisionSync(req.Body, req.ItemNumber)
 	}
 
+	s.retireTurn()
+
 	// Reserve before reading the baseline or invoking the CLI. Even a
 	// complete turn between two watcher reads must invalidate the older read.
 	var replies *replySync
@@ -724,17 +773,17 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		return errors.New("orca: session closed")
 	}
 
-	// Cancel any stale turn poller if still winding down.
+	// A concurrent Send may have started another turn poller meanwhile.
 	s.turnMu.Lock()
-	if s.turnCancel != nil {
-		s.turnCancel()
-	}
+	s.retireTurnLocked()
 	turnCtx, turnCancel := context.WithTimeout(s.ctx, s.agent.turnTimeout)
 	turn := newSteerTracker()
 	s.turnCtx = turnCtx
 	s.activeTurn = turn
 	s.turnCancel = turnCancel
 	s.turnActive = true
+	turnDone := make(chan struct{})
+	s.turnDone = turnDone
 	turnID := s.turnSeq.Add(1)
 	s.turnMu.Unlock()
 
@@ -745,6 +794,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	replies = nil // the turn goroutine now owns the reservation
 	go func() {
 		defer s.wg.Done()
+		defer close(turnDone)
 		defer turnCancel()
 		if reservation != nil {
 			defer reservation.end()
@@ -917,7 +967,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 		chatID = s.resolveHomeChatAfterSend()
 		if chatID == "" {
 			if s.ctx.Err() == nil {
-				s.emit(core.Event{
+				s.emitTurn(turn, core.Event{
 					Type:  core.EventError,
 					Error: errors.New("orca: could not locate bot Home Chat after sending message"),
 				})
@@ -943,16 +993,16 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 				return
 			}
 			if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
-				s.emit(core.Event{
+				s.emitTurn(turn, core.Event{
 					Type:  core.EventError,
 					Error: fmt.Errorf("orca: turn timed out after %v", s.agent.turnTimeout),
 				})
 				return
 			}
 			// Cancelled via CancelTurn (/stop): end cleanly without error.
-			s.emit(core.Event{
+			s.emitTurn(turn, core.Event{
 				Type:      core.EventResult,
-				Content:   window.answer.Text,
+				Content:   visualReplyText(window.answer.Text),
 				SessionID: chatID,
 				Done:      true,
 			})
@@ -970,7 +1020,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 			consecutiveErrs++
 			slog.Warn("orca: agent read failed", "chat", chatID, "attempt", consecutiveErrs, "error", err)
 			if consecutiveErrs >= maxConsecutiveReadErrors {
-				s.emit(core.Event{
+				s.emitTurn(turn, core.Event{
 					Type:  core.EventError,
 					Error: fmt.Errorf("orca: agent read failed %d consecutive times: %w", consecutiveErrs, err),
 				})
@@ -1024,9 +1074,9 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 					window.acknowledge()
 					replies.foreground(chatID, snap, window.acknowledged)
 				}
-				s.emit(core.Event{
+				s.emitTurn(turn, core.Event{
 					Type:      core.EventResult,
-					Content:   window.answer.Text,
+					Content:   visualReplyText(window.answer.Text),
 					SessionID: chatID,
 					Done:      true,
 				})

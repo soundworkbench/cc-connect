@@ -221,7 +221,7 @@ func (r *replySync) consume(chat string, snap *orcaReadResult, push func(string)
 		if push == nil {
 			return
 		}
-		if err := push(reply.text); err != nil {
+		if err := push(visualReplyText(reply.text)); err != nil {
 			slog.Warn("orca: async owner reply delivery failed")
 			return
 		}
