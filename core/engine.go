@@ -1621,6 +1621,11 @@ func (e *Engine) Start() error {
 	}
 
 	e.startAsyncReplies()
+	if starter, ok := e.agent.(AgentStarter); ok {
+		if err := starter.Start(e.ctx); err != nil {
+			slog.Warn("agent start hook failed", "project", e.name, "agent", e.agent.Name(), "error", err)
+		}
+	}
 	e.startObserver()
 	return nil
 }

@@ -45,17 +45,24 @@ type Agent struct {
 	readLimit                    int
 	syncNeedsYou                 bool
 	replies                      *replySync
+	delivery                     *deliveryQueue
+	offlineRetryEvery            time.Duration
+	offlineMaxRetry              time.Duration
 	usageBin                     string
 	usageCmd                     []string
 	runnerOverride               cliRunner        // nil in production; set in tests
 	usageExecOverride            usageExecFunc    // nil in production; set in tests
 	nowFunc                      func() time.Time // nil in production; set in tests
 
-	mu           sync.Mutex
-	sessions     map[*Session]struct{}
-	botInfoCache *cachedBotInfo
-	poller       *botPoller
-	pushReply    func(string) error
+	mu             sync.Mutex
+	stopped        bool
+	sessions       map[*Session]struct{}
+	botInfoCache   *cachedBotInfo
+	poller         *botPoller
+	pushReply      func(string) error
+	replayerCancel context.CancelFunc
+	replayerDone   chan struct{}
+	replayerWake   chan struct{}
 }
 
 // New constructs an Orca Bot agent from cc-connect options.
@@ -111,7 +118,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	if senderID == "" {
 		senderID = defaultSenderID
 	}
-	dataDir := getStr("cc_data_dir")
+	explicitDataDir := getStr("cc_data_dir")
+	dataDir := explicitDataDir
 	if dataDir == "" {
 		dataDir = ".cc-connect"
 	}
@@ -187,11 +195,20 @@ func New(opts map[string]any) (core.Agent, error) {
 		deepItemEvery:      max(idleItem, min(millis("deep_idle_item_poll_ms", 60000), time.Minute)),
 		readLimit:          readLimit,
 		syncNeedsYou:       getBool("sync_needs_you", true),
+		offlineRetryEvery:  millis("offline_retry_ms", defaultOfflineRetryMs),
+		offlineMaxRetry:    millis("offline_max_retry_ms", defaultOfflineMaxMs),
 		sessions:           make(map[*Session]struct{}),
+	}
+	if a.offlineMaxRetry < a.offlineRetryEvery {
+		a.offlineMaxRetry = a.offlineRetryEvery
 	}
 	a.userSessionMap = exclusiveSessions(parseStringMap(opts["user_session_map"]), a.chatSessionMap)
 	if getBool("sync_async_replies", false) {
 		a.replies = newReplySync(dataDir, getStr("cc_project"), botID)
+	}
+	_, offlineReplayExplicit := opts["offline_replay"]
+	if getBool("offline_replay", true) && (explicitDataDir != "" || offlineReplayExplicit) {
+		a.delivery = newDeliveryQueue(dataDir, getStr("cc_project"), botID, positive("offline_max_queue", defaultOfflineMaxQueue), nil)
 	}
 	return a, nil
 }
@@ -297,12 +314,18 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 	return out, nil
 }
 
+func (a *Agent) Start(_ context.Context) error {
+	a.ensureDeliveryReplayer()
+	return nil
+}
+
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	id := strings.TrimSpace(sessionID)
 	private, err := a.authorizeStart(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	a.ensureDeliveryReplayer()
 	s := newSession(ctx, a, id)
 	if private {
 		// Not a Home session: no poller, so no decision cards or worker progress.
@@ -336,28 +359,41 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 
 func (a *Agent) Stop() error {
 	a.mu.Lock()
+	a.stopped = true
 	var watcher *botPoller
 	if a.pushReply != nil {
 		watcher = a.poller
 		a.pushReply = nil
 		watcher.cancel()
 	}
+	replayerCancel := a.replayerCancel
+	replayerDone := a.replayerDone
+	a.replayerCancel = nil
+	a.replayerDone = nil
+	a.replayerWake = nil
 	list := make([]*Session, 0, len(a.sessions))
 	for s := range a.sessions {
 		list = append(list, s)
 	}
 	a.mu.Unlock()
+	if replayerCancel != nil {
+		replayerCancel()
+	}
 	for _, s := range list {
 		_ = s.Close()
 	}
 	if watcher != nil {
 		<-watcher.done
 	}
+	if replayerDone != nil {
+		<-replayerDone
+	}
 	return nil
 }
 
 var (
 	_ core.Agent                    = (*Agent)(nil)
+	_ core.AgentStarter             = (*Agent)(nil)
 	_ core.AgentDoctorInfo          = (*Agent)(nil)
 	_ core.AgentSession             = (*Session)(nil)
 	_ core.InitialSessionIDResolver = (*Agent)(nil)
@@ -710,6 +746,49 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	if req.ItemNumber > 0 {
 		req.Body = s.withDecisionSync(req.Body, req.ItemNumber)
 	}
+	if targetChatID == "" && !s.isHomeChat {
+		return errors.New("orca: non-home session has no bound chat ID")
+	}
+
+	sessionKey := deliverySessionKey(targetChatID, s.isHomeChat)
+	dedupKey := deliveryDedupKey(messageID)
+	if q := s.agent.delivery; q != nil {
+		if dedupKey != "" && q.isDuplicate(sessionKey, dedupKey) {
+			slog.Info("orca: duplicate message skipped",
+				"bot", s.agent.botID, "session", sessionKey, "message_id", messageID)
+			s.emit(core.Event{
+				Type:      core.EventResult,
+				SessionID: targetChatID,
+				Done:      true,
+			})
+			return nil
+		}
+		if q.hasPending(sessionKey) {
+			s.agent.flushDeliverySession(s.ctx, sessionKey)
+			if q.hasPending(sessionKey) {
+				queuedReq := req
+				if queuedReq.ItemNumber == 0 {
+					queuedReq.ChatID = targetChatID
+				}
+				_, dup, qErr := q.enqueue(sessionKey, dedupKey, queuedReq, s.isHomeChat, s.private, messageID, "queued behind pending offline backlog")
+				if qErr != nil {
+					return qErr
+				}
+				s.agent.ensureDeliveryReplayer()
+				notice := offlineQueuedNotice
+				if dup {
+					notice = ""
+				}
+				s.emit(core.Event{
+					Type:      core.EventResult,
+					Content:   notice,
+					SessionID: targetChatID,
+					Done:      true,
+				})
+				return nil
+			}
+		}
+	}
 
 	s.retireTurn()
 
@@ -728,9 +807,6 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	// Capture baseline BEFORE sending so previous turns are never replayed.
 	window := &turnWindow{prompt: req.Body, isolated: !s.isHomeChat && replies == nil}
 	if targetChatID == "" {
-		if !s.isHomeChat {
-			return errors.New("orca: non-home session has no bound chat ID")
-		}
 		if homeID, err := s.client.findHomeChat(s.ctx, s.agent.botID); err == nil && homeID != "" {
 			targetChatID = homeID
 			s.chatID.Store(homeID)
@@ -754,6 +830,27 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		req.ChatID = targetChatID
 	}
 	if err := s.sendRequest(req); err != nil {
+		if q := s.agent.delivery; q != nil && isTransientOfflineError(err) {
+			sk := deliverySessionKey(targetChatID, s.isHomeChat)
+			_, dup, qErr := q.enqueue(sk, dedupKey, req, s.isHomeChat, s.private, messageID, err.Error())
+			if qErr != nil {
+				return fmt.Errorf("orca: send failed (%w) and offline queue persist failed: %v", err, qErr)
+			}
+			s.agent.ensureDeliveryReplayer()
+			notice := offlineQueuedNotice
+			if dup {
+				notice = ""
+			}
+			slog.Warn("orca: send failed due to offline/transient error; message queued for replay",
+				"bot", s.agent.botID, "session", sk, "message_id", messageID, "error", err)
+			s.emit(core.Event{
+				Type:      core.EventResult,
+				Content:   notice,
+				SessionID: targetChatID,
+				Done:      true,
+			})
+			return nil
+		}
 		return err
 	}
 	s.hasSent.Store(true)
@@ -765,6 +862,13 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 		if targetChatID != "" {
 			s.chatID.Store(targetChatID)
 		}
+	}
+	if q := s.agent.delivery; q != nil && dedupKey != "" {
+		keys := []string{sessionKey}
+		if resolvedKey := deliverySessionKey(targetChatID, s.isHomeChat); resolvedKey != "" && resolvedKey != sessionKey {
+			keys = append(keys, resolvedKey)
+		}
+		q.markDelivered(keys, dedupKey)
 	}
 
 	s.closeMu.Lock()
@@ -816,14 +920,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 }
 
 func (s *Session) sendRequest(req sendMessageReq) error {
-	if req.ItemNumber == 0 && req.ChatID != "" && len(req.Body) <= maxAgentSendArgBytes {
-		_, err := s.client.sendAgentMessage(s.ctx, req.ChatID, req.Body)
-		var cliErr *orcaCLIError
-		if !errors.As(err, &cliErr) || cliErr.Code != "unknown_command" {
-			return err
-		}
-	}
-	return s.client.sendMessage(s.ctx, req)
+	return sendRequestWithClient(s.ctx, s.client, req)
 }
 
 // Steer injects a mid-turn user message into the currently running Orca turn

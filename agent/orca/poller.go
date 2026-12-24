@@ -71,10 +71,11 @@ func (a *Agent) StartAsyncReplies(deliver func(string) error) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	a.ensurePollerLocked()
 	a.pushReply = deliver
 	a.poller.notify()
+	a.mu.Unlock()
+	a.ensureDeliveryReplayer()
 }
 
 func (a *Agent) forgetSession(s *Session) {

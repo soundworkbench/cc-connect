@@ -398,6 +398,13 @@ type Agent interface {
 	Stop() error
 }
 
+// AgentStarter is an optional capability interface for agents that perform
+// background startup work when the engine starts (for example, resuming a
+// persisted offline delivery queue after a process restart).
+type AgentStarter interface {
+	Start(ctx context.Context) error
+}
+
 // AgentSession represents a running interactive agent session with a persistent process.
 // AgentSessionSteerer optionally accepts input into the active turn.
 // true,nil means acknowledged; false,nil means definitely not accepted and safe
