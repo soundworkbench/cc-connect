@@ -120,7 +120,7 @@ func (a *Agent) SubmitDecision(ctx context.Context, d core.Decision) (string, co
 		return "", core.MsgDecisionStale
 	}
 	r := itemReceipt{Item: ref, After: i.LastEventID, Version: i.Version, Started: a.now().UnixMilli(), Binding: decisionBinding(d)}
-	req := sendMessageReq{BotID: a.botID, From: a.senderID, Type: "handoff", Subject: fmt.Sprintf("飞书卡片决策 #%d", ref.Number), Body: decisionSyncInstruction(decisionText(d), i.Number, i), ItemNumber: ref.Number}
+	req := sendMessageReq{BotID: a.botID, From: a.senderID, Type: "handoff", Subject: fmt.Sprintf("飞书卡片决策 #%d", ref.Number), Body: decisionSyncInstruction(decisionText(d)+d.Actor.Line(), i.Number, i), ItemNumber: ref.Number}
 	raw, err := c.runner.Run(ctx, append(messageArgs(req), "--json"), []byte(req.Body))
 	var exit *execExitError
 	if errors.As(err, &exit) {

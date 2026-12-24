@@ -212,7 +212,7 @@ func (e *Engine) SendFormCard(req FormRequest) (string, error) {
 }
 
 // handleFormSubmit handles "act:/form-submit <id> <values>".
-func (e *Engine) handleFormSubmit(args string) *Card {
+func (e *Engine) handleFormSubmit(args string, by *DecisionActor) *Card {
 	if e.decisions == nil {
 		cardActionDropped("form", "", "decisions_disabled")
 		return nil
@@ -235,7 +235,7 @@ func (e *Engine) handleFormSubmit(args string) *Card {
 	if !ok {
 		return &Card{Toast: "请把必填项填完"}
 	}
-	r, ok := e.decisions.ResolveForm(id, answers)
+	r, ok := e.decisions.ResolveForm(id, answers, by)
 	if !ok {
 		if cur := e.decisions.Get(id); cur != nil {
 			if cur.State == decisionVoided {
@@ -252,14 +252,14 @@ func (e *Engine) handleFormSubmit(args string) *Card {
 
 // ResolveForm records a pending form's submitted values. It reports false
 // when the form is unknown or already submitted. The returned value is a copy.
-func (s *DecisionStore) ResolveForm(id string, answers []FormAnswer) (*Decision, bool) {
+func (s *DecisionStore) ResolveForm(id string, answers []FormAnswer, by ...*DecisionActor) (*Decision, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.find(id)
 	if d == nil || d.Form == nil || d.State != decisionPending {
 		return nil, false
 	}
-	d.State, d.Values, d.ResolvedAt = decisionAnswered, answers, time.Now()
+	d.State, d.Values, d.ResolvedAt, d.Actor = decisionAnswered, answers, time.Now(), firstActor(by)
 	if err := s.saveLocked(); err != nil {
 		return nil, false
 	}

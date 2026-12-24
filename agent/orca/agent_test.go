@@ -1261,6 +1261,7 @@ func TestEngineStepListAndDecisionCardEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	eng.SetDecisionStore(decStore, 12)
+	eng.SetAdminFrom("user-1") // only admins use the Home Chat
 	t.Cleanup(func() { _ = eng.Stop() })
 
 	eng.ReceiveMessage(p, &core.Message{

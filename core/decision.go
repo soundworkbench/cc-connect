@@ -102,6 +102,8 @@ type Decision struct {
 	// title, Options is empty, and Values holds what was submitted.
 	Form   *FormSpec    `json:"form,omitempty"`
 	Values []FormAnswer `json:"values,omitempty"`
+	// Actor is who answered the card, recorded for agents with member isolation.
+	Actor *DecisionActor `json:"actor,omitempty"`
 }
 
 func (d *Decision) validate() error {
@@ -155,6 +157,10 @@ func (d *Decision) usesForm() bool {
 
 // inboundText is the message the session receives once the decision is resolved.
 func (d *Decision) inboundText() string {
+	return d.answerText() + d.Actor.Line()
+}
+
+func (d *Decision) answerText() string {
 	if d.Form != nil {
 		return formInboundText(d)
 	}
@@ -252,13 +258,13 @@ func (s *DecisionStore) SetMessageID(id, msgID string) error {
 // reports false when the decision is unknown, already resolved, or idx is out
 // of range, so a double tap or a late tap is applied once. The returned value
 // is a copy.
-func (s *DecisionStore) Resolve(id string, idx int, state string) (*Decision, bool) {
-	return s.ResolveSet(id, []int{idx}, state)
+func (s *DecisionStore) Resolve(id string, idx int, state string, by ...*DecisionActor) (*Decision, bool) {
+	return s.ResolveSet(id, []int{idx}, state, by...)
 }
 
 // ResolveSet is Resolve for one or more picks; several picks are kept only
 // for a multiple-choice decision.
-func (s *DecisionStore) ResolveSet(id string, picks []int, state string) (*Decision, bool) {
+func (s *DecisionStore) ResolveSet(id string, picks []int, state string, by ...*DecisionActor) (*Decision, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.find(id)
@@ -274,10 +280,11 @@ func (s *DecisionStore) ResolveSet(id string, picks []int, state string) (*Decis
 	if d.Multi {
 		d.ChosenSet = append([]int(nil), picks...)
 	}
+	d.Actor = firstActor(by)
 	if err := s.saveLocked(); err != nil {
 		slog.Error("decision: persist failed", "id", id, "error", err)
 		if d.Tracking != nil {
-			d.State, d.Chosen, d.ResolvedAt, d.ChosenSet = decisionPending, 0, time.Time{}, nil
+			d.State, d.Chosen, d.ResolvedAt, d.ChosenSet, d.Actor = decisionPending, 0, time.Time{}, nil, nil
 			return nil, false
 		}
 	}
@@ -287,7 +294,7 @@ func (s *DecisionStore) ResolveSet(id string, picks []int, state string) (*Decis
 
 // ResolveAll answers a pending checklist with every option (全部同意). The
 // returned value is a copy.
-func (s *DecisionStore) ResolveAll(id string) (*Decision, bool) {
+func (s *DecisionStore) ResolveAll(id string, by ...*DecisionActor) (*Decision, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.find(id)
@@ -299,6 +306,7 @@ func (s *DecisionStore) ResolveAll(id string) (*Decision, bool) {
 		d.ChosenSet = append(d.ChosenSet, i+1)
 	}
 	d.State, d.Chosen, d.AllAgreed, d.ResolvedAt = decisionAnswered, 1, true, time.Now()
+	d.Actor = firstActor(by)
 	if err := s.saveLocked(); err != nil {
 		slog.Error("decision: persist failed", "id", id, "error", err)
 	}
@@ -708,7 +716,7 @@ func (e *Engine) wakeDecisions() {
 
 // handleDecisionTap handles "act:/decision <id> <n>" and returns the card that
 // replaces the tapped one.
-func (e *Engine) handleDecisionTap(args string) *Card {
+func (e *Engine) handleDecisionTap(args string, by *DecisionActor) *Card {
 	if e.decisions == nil {
 		cardActionDropped("decision", "", "decisions_disabled")
 		return nil
@@ -723,7 +731,7 @@ func (e *Engine) handleDecisionTap(args string) *Card {
 		cardActionDropped("decision", f[0], "bad_arguments")
 		return nil
 	}
-	if d, ok := e.decisions.Resolve(f[0], idx, decisionAnswered); ok {
+	if d, ok := e.decisions.Resolve(f[0], idx, decisionAnswered, by); ok {
 		e.wakeDecisions() // delivery runs in the loop so it is retried if the session is not ready
 		return e.decisionCallback(d)
 	}
@@ -756,7 +764,7 @@ func parseFormValues(kind, id, raw string) map[string]any {
 
 // handleDecisionForm handles "act:/decision-form <id> <values>", the submit of
 // a decision's dropdown, and returns the card that replaces it.
-func (e *Engine) handleDecisionForm(args string) *Card {
+func (e *Engine) handleDecisionForm(args string, by *DecisionActor) *Card {
 	if e.decisions == nil {
 		cardActionDropped("decision_form", "", "decisions_disabled")
 		return nil
@@ -764,7 +772,7 @@ func (e *Engine) handleDecisionForm(args string) *Card {
 	id, raw, _ := strings.Cut(strings.TrimSpace(args), " ")
 	values := parseFormValues("decision_form", id, raw)
 	if d := e.decisions.Get(id); d != nil && d.Checklist {
-		return e.handleChecklistSubmit(d, values)
+		return e.handleChecklistSubmit(d, values, by)
 	}
 	var picks []int
 	seen := map[int]bool{}
@@ -785,7 +793,7 @@ func (e *Engine) handleDecisionForm(args string) *Card {
 		add(v)
 	}
 	sort.Ints(picks)
-	if d, ok := e.decisions.ResolveSet(id, picks, decisionAnswered); ok {
+	if d, ok := e.decisions.ResolveSet(id, picks, decisionAnswered, by); ok {
 		e.wakeDecisions()
 		return e.decisionCallback(d)
 	}
@@ -805,7 +813,7 @@ func (e *Engine) handleDecisionForm(args string) *Card {
 
 // handleChecklistSubmit takes the ticked rows of a checklist; an empty submit
 // only shows a notice.
-func (e *Engine) handleChecklistSubmit(d *Decision, values map[string]any) *Card {
+func (e *Engine) handleChecklistSubmit(d *Decision, values map[string]any, by *DecisionActor) *Card {
 	switch d.State {
 	case decisionVoided:
 		return &Card{Toast: decisionVoidToast}
@@ -822,7 +830,7 @@ func (e *Engine) handleChecklistSubmit(d *Decision, values map[string]any) *Card
 	if len(picks) == 0 {
 		return &Card{Toast: checklistEmptyToast}
 	}
-	if r, ok := e.decisions.ResolveSet(d.ID, picks, decisionAnswered); ok {
+	if r, ok := e.decisions.ResolveSet(d.ID, picks, decisionAnswered, by); ok {
 		e.wakeDecisions()
 		return buildDecisionCard(r)
 	}
@@ -833,13 +841,13 @@ func (e *Engine) handleChecklistSubmit(d *Decision, values map[string]any) *Card
 }
 
 // handleDecisionAll handles "act:/decision-all <id>", 全部同意 on a checklist.
-func (e *Engine) handleDecisionAll(args string) *Card {
+func (e *Engine) handleDecisionAll(args string, by *DecisionActor) *Card {
 	if e.decisions == nil {
 		cardActionDropped("decision_all", "", "decisions_disabled")
 		return nil
 	}
 	id, _, _ := strings.Cut(strings.TrimSpace(args), " ") // form values may follow; not needed
-	if r, ok := e.decisions.ResolveAll(id); ok {
+	if r, ok := e.decisions.ResolveAll(id, by); ok {
 		e.wakeDecisions()
 		return buildDecisionCard(r)
 	}

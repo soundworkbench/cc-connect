@@ -316,6 +316,11 @@ func (e *Engine) queuedBatchSize(messages []queuedMessage, router any) int {
 		if !batchable(messages[n]) {
 			break
 		}
+		// One identity header covers a whole batch, so under member isolation a
+		// member's text must not travel under an admin's role.
+		if e.memberIsolator() != nil && messages[n].userID != messages[0].userID {
+			break
+		}
 		if routeOrigins && isHumanQueuedTurn(messages[n]) != human {
 			break
 		}

@@ -33,7 +33,9 @@ type Agent struct {
 	dataDir                      string
 	attachmentsDir               string
 	attachmentsPathMap           []pathMapping
-	chatSessionMap               map[string]string
+	chatSessionMap               map[string]string // group chat ID -> Orca chat UUID
+	userSessionMap               map[string]string // private-chat user ID -> Orca chat UUID
+	userNameMap                  map[string]string // user ID -> display name
 	pollInterval                 time.Duration
 	turnTimeout                  time.Duration
 	workPollEvery                time.Duration
@@ -171,7 +173,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		dataDir:            dataDir,
 		attachmentsDir:     attachmentsDir,
 		attachmentsPathMap: attachmentsPathMap,
-		chatSessionMap:     parseChatSessionMap(opts["chat_session_map"]),
+		chatSessionMap:     parseStringMap(opts["chat_session_map"]),
+		userNameMap:        parseStringMap(opts["user_name_map"]),
 		usageBin:           usageBin,
 		usageCmd:           usageCmd,
 		pollInterval:       millis("poll_interval_ms", defaultPollIntervalMs),
@@ -186,13 +189,14 @@ func New(opts map[string]any) (core.Agent, error) {
 		syncNeedsYou:       getBool("sync_needs_you", true),
 		sessions:           make(map[*Session]struct{}),
 	}
+	a.userSessionMap = exclusiveSessions(parseStringMap(opts["user_session_map"]), a.chatSessionMap)
 	if getBool("sync_async_replies", false) {
 		a.replies = newReplySync(dataDir, getStr("cc_project"), botID)
 	}
 	return a, nil
 }
 
-func parseChatSessionMap(raw any) map[string]string {
+func parseStringMap(raw any) map[string]string {
 	out := make(map[string]string)
 	switch m := raw.(type) {
 	case map[string]string:
@@ -235,7 +239,7 @@ func (a *Agent) ResolveInitialSessionID(sessionKey string) string {
 
 func (a *Agent) isMappedSessionID(chatID string) bool {
 	chatID = strings.TrimSpace(chatID)
-	if chatID == "" || len(a.chatSessionMap) == 0 {
+	if chatID == "" {
 		return false
 	}
 	for _, target := range a.chatSessionMap {
@@ -243,7 +247,7 @@ func (a *Agent) isMappedSessionID(chatID string) bool {
 			return true
 		}
 	}
-	return false
+	return a.isUserSessionID(chatID)
 }
 
 func (a *Agent) client() *orcaClient {
@@ -295,7 +299,18 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	id := strings.TrimSpace(sessionID)
+	private, err := a.authorizeStart(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	s := newSession(ctx, a, id)
+	if private {
+		// Not a Home session: no poller, so no decision cards or worker progress.
+		s.private = true
+		a.register(s)
+		go s.deliverBackground()
+		return s, nil
+	}
 	homeID, err := s.client.findHomeChat(ctx, a.botID)
 	if err != nil {
 		slog.Warn("orca: initial home chat lookup failed", "bot", a.botID, "error", err)
@@ -346,6 +361,8 @@ var (
 	_ core.AgentDoctorInfo          = (*Agent)(nil)
 	_ core.AgentSession             = (*Session)(nil)
 	_ core.InitialSessionIDResolver = (*Agent)(nil)
+	_ core.MemberSessionIsolator    = (*Agent)(nil)
+	_ core.SenderNamer              = (*Agent)(nil)
 	_ core.AgentSessionSteerer      = (*Session)(nil)
 	_ core.AgentSessionCanceller    = (*Session)(nil)
 	_ core.PermissionApprovalAll    = (*Session)(nil)
@@ -462,6 +479,7 @@ type Session struct {
 	cancel context.CancelFunc
 
 	isHomeChat bool
+	private    bool         // a member's own session, re-verified before every send
 	chatID     atomic.Value // string
 	events     chan core.Event
 	queueMu    sync.Mutex
@@ -637,6 +655,9 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	if !s.Alive() {
 		return errors.New("orca: session closed")
 	}
+	if err := s.verifyPrivate(); err != nil {
+		return err
+	}
 
 	req, targetChatID := s.buildSendRequest(prompt, messageID, images, files, s.CurrentSessionID())
 	if req.ItemNumber > 0 {
@@ -770,6 +791,10 @@ func (s *Session) Steer(prompt, messageID string, images []core.ImageAttachment,
 	active := s.turnActive && s.activeTurn != nil
 	s.turnMu.Unlock()
 	if !active {
+		return false, nil
+	}
+	// Leave a refused message to the queue, whose Send reports the reason.
+	if s.verifyPrivate() != nil {
 		return false, nil
 	}
 
@@ -1059,7 +1084,7 @@ func (s *Session) RespondPermission(requestID string, result core.PermissionResu
 	if choice == "" {
 		return nil
 	}
-	body := fmt.Sprintf("[飞书决策卡回传]\nItem: #%d\n用户选择/回复：%s\n请按此决定继续推进，并更新 Item #%d 的状态与评论。", route.Number, choice, route.Number)
+	body := fmt.Sprintf("[飞书决策卡回传]\nItem: #%d\n用户选择/回复：%s%s\n请按此决定继续推进，并更新 Item #%d 的状态与评论。", route.Number, choice, result.Actor.Line(), route.Number)
 	defer s.poller.notify()
 	return s.client.sendMessage(s.ctx, sendMessageReq{
 		BotID:      s.agent.botID,

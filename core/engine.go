@@ -598,6 +598,7 @@ type interactiveState struct {
 	queueSessionID string
 	queueRetired   bool
 	agentSession   AgentSession
+	notProvisioned bool // member isolation refused to start a session
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -1779,6 +1780,9 @@ func (e *Engine) initPlatformCapabilities(p Platform) {
 	if nav, ok := p.(CardNavigable); ok {
 		nav.SetCardNavigationHandler(e.handleCardNav)
 	}
+	if nav, ok := p.(CardClickNavigable); ok {
+		nav.SetCardClickHandlers(e.handleCardClick, e.guardCardClick)
+	}
 	if m, ok := p.(SecretMasker); ok && e.secrets != nil {
 		m.SetSecretStore(e.secrets)
 	}
@@ -2271,6 +2275,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 
 	// Voice message: transcribe to text first
 	if msg.Audio != nil {
+		if ok, _ := e.admitMember(p, msg, ""); !ok {
+			return
+		}
 		// If STT is configured, use it for transcription (more accurate)
 		if e.speech.Enabled && e.speech.STT != nil {
 			e.handleVoiceMessage(p, msg)
@@ -2334,6 +2341,11 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBannedWordBlocked))
 			return
 		}
+	}
+
+	admitted, noAnswers := e.admitMember(p, msg, content)
+	if !admitted {
+		return
 	}
 
 	// Multi-workspace resolution
@@ -2435,17 +2447,20 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 
 	// Permission responses bypass the session lock.
 	// Must be after workspace resolution so interactiveKey is correct.
-	var userInputHandled bool
-	questionContent := content
-	content, userInputHandled = e.handleAsyncUserInput(p, msg, content, interactiveKey, sessions)
-	if userInputHandled {
-		return
-	}
-	if content != questionContent {
-		msg.Content = content
-	}
-	if e.handlePendingPermission(p, msg, content, interactiveKey) {
-		return
+	// A member writing in a group cannot answer for an admin.
+	if !noAnswers {
+		var userInputHandled bool
+		questionContent := content
+		content, userInputHandled = e.handleAsyncUserInput(p, msg, content, interactiveKey, sessions)
+		if userInputHandled {
+			return
+		}
+		if content != questionContent {
+			msg.Content = content
+		}
+		if e.handlePendingPermission(p, msg, content, interactiveKey) {
+			return
+		}
 	}
 
 	// "!" prefix: treat as shell command (same as /shell)
@@ -3129,6 +3144,7 @@ found:
 		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: updatedInput,
+			Actor:        e.decisionActor(CardClick{UserID: msg.UserID, UserName: msg.UserName}),
 		}); err != nil {
 			slog.Error("failed to send AskUserQuestion response", "error", err)
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
@@ -3587,7 +3603,11 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		state = msg.executionState
 	} else {
 		e.compactBeforeModelRecycle(interactiveKey, turnAgent, session, admittedPreview, p, msg.ReplyCtx, notifySwitch)
-		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, msg.executionState)
+		var origin SessionOrigin
+		if e.memberIsolator() != nil {
+			origin = e.messageOrigin(msg)
+		}
+		state = e.getOrCreateInteractiveStateFor(origin, interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, msg.executionState)
 	}
 	if state == nil {
 		return
@@ -3646,10 +3666,15 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	state.mu.Lock()
 	turnAgentSession := state.agentSession
+	notProvisioned := state.notProvisioned
 	state.mu.Unlock()
 	if turnAgentSession == nil {
 		if !msg.scheduledMute {
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+			text := e.i18n.T(MsgFailedToStartAgentSession)
+			if notProvisioned {
+				text = SessionNotProvisionedMessage
+			}
+			e.reply(p, msg.ReplyCtx, text)
 		}
 		return
 	}
@@ -3903,6 +3928,20 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // When agentOverride is non-nil it is used instead of e.agent to start the session.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
 func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, expected ...*interactiveState) *interactiveState {
+	var origin SessionOrigin
+	if e.memberIsolator() != nil {
+		key := ccSessionKey
+		if key == "" {
+			key = sessionKey
+		}
+		origin = e.originForKey(key)
+	}
+	return e.getOrCreateInteractiveStateFor(origin, sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, expected...)
+}
+
+// getOrCreateInteractiveStateFor is getOrCreateInteractiveStateWith for a known
+// sender. origin decides which remote session may be used (member_isolation.go).
+func (e *Engine) getOrCreateInteractiveStateFor(origin SessionOrigin, sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, expected ...*interactiveState) *interactiveState {
 	// /stop removes the state from the map immediately but tears the process
 	// down in the background. Wait that teardown out *before* taking the lock:
 	// spawning now would start a second process on the same agent session ID
@@ -3927,7 +3966,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		ccKey = ccSessionKey
 	}
 
-	pinnedSessionID := pinnedSessionIDFor(agent, ccKey)
+	pinnedSessionID, bindErr := sessionBinding(agent, origin, ccKey)
 	var carriedQueue *interactiveState
 	if ok && state.agentSession != nil && state.agentSession.Alive() {
 		// Verify the running agent session matches the current active session.
@@ -3944,7 +3983,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// - the process has not reported an ID yet (startup; empty want is OK).
 		// If wantID is empty (/new, cleared session) but the process already has
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
-		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
+		needRecycle := bindErr != nil || (currentID != "" && (wantID == "" || wantID != currentID))
 		// After a default model change the process restarts with --resume on
 		// the new model, unless background work started by the last turn is
 		// still running there.
@@ -4072,13 +4111,17 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := agent.StartSession(e.ctx, startSessionID)
+	var agentSession AgentSession
+	err := bindErr
+	if err == nil {
+		agentSession, err = e.startAgentSession(agent, origin, startSessionID)
+	}
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback — unless
 		// this channel is explicitly pinned by InitialSessionIDResolver, in
 		// which case falling back to "" would leak into the default session.
-		if startSessionID != "" && pinnedSessionID == "" {
+		if startSessionID != "" && pinnedSessionID == "" && !errors.Is(err, ErrSessionNotProvisioned) {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
@@ -4087,7 +4130,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
 			startAt = time.Now()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = e.startAgentSession(agent, origin, "")
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -4102,7 +4145,8 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 				Platform:   p.Name(),
 				Error:      fmt.Sprintf("failed to start session: %v", err),
 			})
-			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session}
+			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session,
+				notProvisioned: errors.Is(err, ErrSessionNotProvisioned)}
 			if carriedQueue != nil {
 				adoptPendingFromPlaceholder(carriedQueue, newState)
 			}
@@ -5446,6 +5490,14 @@ func (e *Engine) processTurnEvents(automated bool, state *interactiveState, sess
 				return
 			}
 			terminalReply(p, e.i18n.T(MsgPermissionChannelLost), err, e.i18n.T(MsgPermissionChannelLost))
+			e.notifyDroppedQueuedMessages(state, err)
+			return
+		}
+		if errors.Is(err, ErrSessionNotProvisioned) {
+			sp.discard()
+			if !muteScheduledNotices {
+				e.send(p, replyCtx, SessionNotProvisionedMessage)
+			}
 			e.notifyDroppedQueuedMessages(state, err)
 			return
 		}
@@ -12118,7 +12170,7 @@ func (e *Engine) tryProviderAddPreset(p Platform, msg *Message, switcher Provide
 // ──────────────────────────────────────────────────────────────
 
 // SendToSession sends a message to an active session from an external caller (API/CLI).
-// If sessionKey is empty, it picks the first active session.
+// If sessionKey is empty, the only active session is used; several are an error.
 func (e *Engine) SendToSession(sessionKey, message string) error {
 	return e.SendToSessionWithAttachments(sessionKey, message, nil, nil, nil, false)
 }
@@ -12334,15 +12386,9 @@ func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTar
 			state = s
 			break
 		}
-	} else if len(e.interactiveStates) > 1 && attachments {
+	} else if len(e.interactiveStates) > 1 {
 		e.interactiveMu.Unlock()
-		return sendTarget{}, fmt.Errorf("multiple active sessions; must specify --session to send attachments")
-	} else {
-		for key, s := range e.interactiveStates {
-			resolvedSessionKey = key
-			state = s
-			break
-		}
+		return sendTarget{}, errAmbiguousSend(attachments)
 	}
 	e.interactiveMu.Unlock()
 
@@ -12632,16 +12678,10 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 			state = s
 			break
 		}
-	} else if len(e.interactiveStates) > 1 && hasAttachments {
-		// Multiple sessions with attachments but no explicit sessionKey: ambiguous
+	} else if len(e.interactiveStates) > 1 {
+		// Never guess: a wrong pick shows one person another's content.
 		e.interactiveMu.Unlock()
-		return nil, nil, nil, fmt.Errorf("multiple active sessions; must specify --session to send attachments")
-	} else {
-		// Multiple sessions but text-only: pick the first (legacy behavior)
-		for _, s := range e.interactiveStates {
-			state = s
-			break
-		}
+		return nil, nil, nil, errAmbiguousSend(hasAttachments)
 	}
 	e.interactiveMu.Unlock()
 
@@ -13142,7 +13182,13 @@ func (e *Engine) sendWithCard(p Platform, replyCtx any, card *Card) {
 
 // handleCardNav is called by platforms that support in-place card updates.
 // It routes nav: and act: prefixed actions to the appropriate render function.
+// The clicker is unknown here, so member isolation accepts nothing.
 func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
+	return e.handleCardClick(action, sessionKey, CardClick{})
+}
+
+// navigateCard performs an action already authorized by handleCardClick.
+func (e *Engine) navigateCard(action, sessionKey string, by *DecisionActor) *Card {
 	var prefix, body string
 	if i := strings.Index(action, ":"); i >= 0 {
 		prefix = action[:i]
@@ -13166,7 +13212,7 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 	}
 
 	if prefix == "act" && cmd == "/form-submit" {
-		return e.handleFormSubmit(args)
+		return e.handleFormSubmit(args, by)
 	}
 
 	if prefix == "act" && cmd == "/secret-submit" {
@@ -13183,15 +13229,15 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 		}
 	}
 	if prefix == "act" && cmd == "/decision-form" {
-		return e.handleDecisionForm(args)
+		return e.handleDecisionForm(args, by)
 	}
 
 	if prefix == "act" && cmd == "/decision-all" {
-		return e.handleDecisionAll(args)
+		return e.handleDecisionAll(args, by)
 	}
 
 	if prefix == "act" && cmd == "/decision" {
-		return e.handleDecisionTap(args)
+		return e.handleDecisionTap(args, by)
 	}
 
 	if prefix == "act" {
@@ -16286,22 +16332,29 @@ func (e *Engine) HandleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	// timeout only controls how long we *wait* for the response.
 	relayStartID := session.GetAgentSessionID()
 	// Resolve the originating channel, not the synthetic relay storage key.
-	relayPinnedID := pinnedSessionIDFor(agent, sourceSessionKey)
+	var origin SessionOrigin
+	if e.memberIsolator() != nil {
+		origin = e.originForKey(sourceSessionKey)
+	}
+	relayPinnedID, err := sessionBinding(agent, origin, sourceSessionKey)
+	if err != nil {
+		return "", fmt.Errorf("start relay session: %w", err)
+	}
 	if relayPinnedID != "" && relayStartID != relayPinnedID {
 		relayStartID = relayPinnedID
 		session.SetAgentSessionID(relayPinnedID, agent.Name())
 		sessions.Save()
 	}
-	agentSession, err := agent.StartSession(e.ctx, relayStartID)
+	agentSession, err := e.startAgentSession(agent, origin, relayStartID)
 	if err != nil {
 		// Resume failed — fall back to a fresh session so the relay is not
 		// permanently broken by a corrupted/stale session ID (unless pinned).
-		if session.GetAgentSessionID() != "" && relayPinnedID == "" {
+		if session.GetAgentSessionID() != "" && relayPinnedID == "" && !errors.Is(err, ErrSessionNotProvisioned) {
 			slog.Warn("relay: session resume failed, trying fresh session",
 				"relay_key", relaySessionKey, "error", err)
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = e.startAgentSession(agent, origin, "")
 		}
 		if err != nil {
 			return "", fmt.Errorf("start relay session: %w", err)
@@ -16701,12 +16754,10 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 	if chatID == "" {
 		chatID = extractChannelID(sessionKey)
 	}
-	role := "member"
-	if e.isAdmin(userID) {
-		role = "owner"
-	}
+	role := e.senderRole(userID)
+	userName = e.senderName(userID, userName)
 	if userName != "" {
-		safeName := strings.NewReplacer(`"`, `'`, "\n", " ", "\r", "").Replace(userName)
+		safeName := headerSafeName(userName)
 		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" role=%s platform=%s chat_id=%s]\n%s", userID, safeName, role, platform, chatID, content)
 	}
 	return fmt.Sprintf("[cc-connect sender_id=%s role=%s platform=%s chat_id=%s]\n%s", userID, role, platform, chatID, content)

@@ -21,6 +21,13 @@ type decisionPlatform struct {
 
 func (p *decisionPlatform) SetCardNavigationHandler(h core.CardNavigationHandler) { p.nav = h }
 
+// SetCardClickHandlers makes every p.nav call a click by the admin user-a.
+func (p *decisionPlatform) SetCardClickHandlers(h core.CardClickHandler, _ core.CardClickGuard) {
+	p.nav = func(action, key string) *core.Card {
+		return h(action, key, core.CardClick{UserID: "user-a", ChatID: "chat-a"})
+	}
+}
+
 const testOrigin = "feishu:chat-a:user-a"
 
 func (p *decisionPlatform) PatchCard(_ context.Context, id, key string, c *core.Card) error {
@@ -78,6 +85,7 @@ func TestDecisionCrossChatCompletionWithoutAssistant(t *testing.T) {
 			t.Fatal(err)
 		}
 		eng.SetDecisionStore(ds, 12)
+		eng.SetAdminFrom("user-a")
 		if err := eng.Start(); err != nil {
 			t.Fatal(err)
 		}

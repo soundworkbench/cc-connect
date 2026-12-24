@@ -2206,6 +2206,30 @@ app_secret = "your-feishu-app-secret"
 # # deep_idle_after_ms = 600000           # Time since last activity before deep idle
 # # deep_idle_item_poll_ms = 60000        # Needs-You intervals are capped at 60 seconds
 #
+# # Sessions for people who are not in the project's admin_from. Only admins use
+# # the bot's Home Chat. Everyone else is confined to the session bound below and
+# # answered "尚未开通" when there is none, so set admin_from first. To give the
+# # agent the sender header (sender_id, sender_name, role, chat_id), also set
+# # inject_sender = true on the project.
+# # 不在 admin_from 中的成员只能使用下面绑定的会话，未绑定时回复「尚未开通」，
+# # 不会进入 Home Chat。需先设置项目的 admin_from；要让 Agent 看到发送者信息，
+# # 还需在项目上设置 inject_sender = true。
+#
+# # Group chat ID -> Orca chat UUID / 群 chat_id -> Orca 会话 UUID
+# [projects.agent.options.chat_session_map]
+# "oc_your_group_chat_id" = "your-group-orca-chat-uuid"
+#
+# # Private chats: sender open_id -> Orca chat UUID. Give each person their own;
+# # entries sharing a UUID are ignored. / 私聊：发送者 open_id -> Orca 会话 UUID，
+# # 每人一个，重复的 UUID 会被忽略。
+# [projects.agent.options.user_session_map]
+# "ou_member_a_open_id" = "member-a-orca-chat-uuid"
+# "ou_member_b_open_id" = "member-b-orca-chat-uuid"
+#
+# # Optional: open_id -> display name used as sender_name / 可选：sender_name 显示名
+# [projects.agent.options.user_name_map]
+# "ou_member_a_open_id" = "Member A"
+#
 # [[projects.platforms]]
 # type = "feishu"
 # [projects.platforms.options]

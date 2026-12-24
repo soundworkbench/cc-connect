@@ -362,6 +362,9 @@ func (s *Session) GetHistory(n int) []HistoryEntry {
 type UserMeta struct {
 	UserName string `json:"user_name,omitempty"`
 	ChatName string `json:"chat_name,omitempty"`
+	// UserID and ChatType identify who the session serves (see SessionOrigin).
+	UserID   string `json:"user_id,omitempty"`
+	ChatType string `json:"chat_type,omitempty"`
 }
 
 // snapshotVersion tracks the schema version so we can detect data saved by
@@ -591,6 +594,25 @@ func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) 
 	if chatName != "" {
 		meta.ChatName = chatName
 	}
+}
+
+// noteOrigin records who a session key serves and reports whether that changed.
+func (sm *SessionManager) noteOrigin(sessionKey, userID, chatType string) bool {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	meta := sm.userMeta[sessionKey]
+	if meta == nil {
+		meta = &UserMeta{}
+		sm.userMeta[sessionKey] = meta
+	}
+	if chatType == "" {
+		chatType = meta.ChatType
+	}
+	if meta.UserID == userID && meta.ChatType == chatType {
+		return false
+	}
+	meta.UserID, meta.ChatType = userID, chatType
+	return true
 }
 
 // GetUserMeta returns a copy of the stored metadata for a session key, or nil.

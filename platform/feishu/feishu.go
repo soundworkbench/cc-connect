@@ -177,6 +177,8 @@ type Platform struct {
 	wsClient         *larkws.Client
 	handler          core.MessageHandler
 	cardNavHandler   core.CardNavigationHandler
+	cardClickHandler core.CardClickHandler
+	cardClickGuard   core.CardClickGuard
 	crm              *crmBridge
 	cancel           context.CancelFunc
 	catchup          *p2pCatchup
@@ -372,6 +374,35 @@ type feishuRequestFunc func(client *lark.Client, options ...larkcore.RequestOpti
 
 func (p *Platform) SetCardNavigationHandler(h core.CardNavigationHandler) {
 	p.cardNavHandler = h
+}
+
+// SetCardClickHandlers implements core.CardClickNavigable.
+func (p *Platform) SetCardClickHandlers(handle core.CardClickHandler, guard core.CardClickGuard) {
+	p.cardClickHandler, p.cardClickGuard = handle, guard
+}
+
+// knownChatType is the core chat type of a chat already seen, or "".
+func (p *Platform) knownChatType(chatID string) string {
+	v, ok := p.chatKinds.Load(chatID)
+	if !ok {
+		return ""
+	}
+	if v.(chatKind).chatType == core.ChatTypePrivate {
+		return core.ChatTypePrivate
+	}
+	return core.ChatTypeGroup
+}
+
+// cardClick describes a click from the event alone. The callback must answer
+// quickly, so a name not cached yet is only looked up for the next time.
+func (p *Platform) cardClick(userID, chatID string) core.CardClick {
+	click := core.CardClick{UserID: userID, ChatID: chatID, ChatType: p.knownChatType(chatID)}
+	if name, ok := p.userNameCache.Load(userID); ok {
+		click.UserName, _ = name.(string)
+	} else {
+		go p.resolveUserName(userID)
+	}
+	return click
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -1058,6 +1089,20 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		return p.onWelcomeTap(text, userID, chatID, messageID, sessionKey), nil
 	}
 
+	// Ask the engine before anything is dispatched or the card is rewritten: a
+	// refused click must leave the card as it is for the person it waits for.
+	navigate := p.cardNavHandler
+	if p.cardClickHandler != nil {
+		click := p.cardClick(userID, chatID)
+		if notice := p.cardClickGuard(actionVal, sessionKey, click); notice != "" {
+			p.cardDropped("not_permitted", "card", messageID, "user", userID, "action", cardActionForLog(actionVal))
+			return &callback.CardActionTriggerResponse{Toast: &callback.Toast{Type: "warning", Content: notice}}, nil
+		}
+		navigate = func(action, sessionKey string) *core.Card {
+			return p.cardClickHandler(action, sessionKey, click)
+		}
+	}
+
 	// nav: / act: — synchronous card update
 	if strings.HasPrefix(actionVal, "nav:") || strings.HasPrefix(actionVal, "act:") {
 		if messageID != "" {
@@ -1082,10 +1127,10 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 				},
 			}, nil
 		}
-		if p.cardNavHandler != nil {
+		if navigate != nil {
 			done := make(chan *core.Card, 1)
 			go func() {
-				done <- p.cardNavHandler(actionVal, sessionKey)
+				done <- navigate(actionVal, sessionKey)
 			}()
 
 			select {
@@ -1122,7 +1167,7 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			}
 		}
 		reason := "no_card_update"
-		if p.cardNavHandler == nil {
+		if navigate == nil {
 			reason = "no_handler"
 		}
 		p.cardDropped(reason, "card", messageID, "action", cardActionForLog(actionVal))
@@ -1496,8 +1541,14 @@ func (p *Platform) dispatchCoreMessage(msg *core.Message) {
 	if msg == nil || h == nil {
 		return
 	}
-	if rc, ok := msg.ReplyCtx.(replyContext); ok && msg.Source == "" {
-		msg.Source = rc.source
+	if rc, ok := msg.ReplyCtx.(replyContext); ok {
+		if msg.Source == "" {
+			msg.Source = rc.source
+		}
+		msg.ChatID, msg.ChatType = rc.chatID, p.knownChatType(rc.chatID)
+		if rc.isGroup {
+			msg.ChatType = core.ChatTypeGroup
+		}
 	}
 	p.populateWorkspaceChannelKeys(msg)
 	if p.isMessageRecalled(msg.MessageID) {
@@ -6474,6 +6525,8 @@ func (p *Platform) onBotMenu(event *larkapplication.P2BotMenuV6) error {
 		SessionKey: sessionKey,
 		Platform:   p.platformName,
 		Content:    content,
+		ChatID:     userID,
+		ChatType:   core.ChatTypePrivate,
 		UserID:     userID,
 		UserName:   userName,
 		ReplyCtx:   replyContext{chatID: userID, sessionKey: sessionKey},

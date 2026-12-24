@@ -53,6 +53,20 @@ On startup, `agent/orca` inspects `orca_bin`:
 - If `orca_bin` looks like a wrapper script or container invocation (e.g., `docker exec`) and neither `attachments_dir` nor `attachments_path_map` is configured, it logs a warning reminding you to mount the attachment directory or configure path mapping.
 - If `attachments_path_map` is configured but does not cover `attachments_dir`, it logs a warning so path mismatches are caught immediately.
 
+## Isolate members from the Home Chat
+
+Only people in the project's `admin_from` use the bot's Home Chat. Set `admin_from` before upgrading: with it empty, nobody is an admin. Everyone else is a member and reaches only a session bound under `[projects.agent.options]`:
+
+- `chat_session_map`: group chat ID to Orca chat UUID.
+- `user_session_map`: sender open ID to Orca chat UUID, for private chats. Each person needs their own chat. Entries that share a UUID with another user or a group are ignored and logged.
+- `user_name_map` (optional): open ID to the display name sent as `sender_name`.
+
+A member without a binding gets `尚未开通`, including in a group missing from `chat_session_map`. The same happens in a private chat when the bound chat is closed, missing or the Home Chat itself, or when the chat list cannot be read. The bridge checks this when it starts the session and again before each message. It never falls back to the Home Chat or creates a chat. Members' sessions get no Home decision cards and no worker progress.
+
+Members may run only `/help`, `/whoami` and `/stop`. Cards answer to admins only, except that members may answer cards in their own bound private chat. Answers forwarded to Orca name the person who clicked. Platforms that cannot identify the clicker (currently all except Feishu/Lark) accept no card actions for Orca projects.
+
+Set `inject_sender = true` on the project to prefix each message with the sender's ID, name, role and chat ID. The bridge writes this header itself, so a header typed into the message body does not change the role.
+
 ## Send asynchronous Home Chat replies to the owner
 
 Set `sync_async_replies = true` under `[projects.agent.options]` to forward completed Home Chat replies after worker, mail or automation wakes. The default is `false`. The shared poller uses the same active and idle intervals as Needs-You discovery, even when `sync_needs_you` is off. It can deliver after a restart before the next user message.
