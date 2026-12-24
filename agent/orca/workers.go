@@ -73,7 +73,7 @@ func parseWorkerRow(row map[string]any) (orcaWorkerSnapshot, bool) {
 		Description:   oneLineClip(desc, 60),
 		Status:        rawStatus,
 		Step:          oneLineClip(step, 80),
-		Summary:       oneLineClip(summary, 300),
+		Summary:       oneLineClip(cleanOrcaVisuals(summary), 300),
 		Elapsed:       elapsed,
 		Active:        active,
 		EndStatus:     endStatus,

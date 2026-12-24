@@ -16,7 +16,8 @@ type turnWindow struct {
 	prompt              string
 	started, open       bool
 	turnID, user        string
-	answer              orcaEntry
+	answer              orcaEntry // raw: its text identifies the reply cursor
+	shown               string    // cleaned draft already emitted for answer
 	acknowledged        []string
 }
 
@@ -123,6 +124,37 @@ func (w *turnWindow) acknowledge() {
 	}
 }
 
+// Drafts are appended by the reader, so emit only the unseen suffix. If the
+// cleaned text no longer extends what was shown, start the draft over.
+func (w *turnWindow) showDraft(s *Session, chat string, turn *steerTracker) {
+	text := cleanOrcaVisualDraft(w.answer.Text)
+	if rest, ok := strings.CutPrefix(w.shown, text); ok && strings.TrimSpace(rest) == "" {
+		return // at most trailing whitespace was withdrawn
+	}
+	if !strings.HasPrefix(text, w.shown) {
+		s.emitTurn(turn, core.Event{Type: core.EventProgress, PreviewOnly: true, SessionID: chat})
+		w.shown = ""
+	}
+	if text == "" {
+		return
+	}
+	s.emitTurn(turn, core.Event{Type: core.EventText, PreviewOnly: true, Content: text[len(w.shown):], SessionID: chat})
+	w.shown = text
+}
+
+// Without this boundary the next message would be glued onto the draft,
+// e.g. an intermediate NO_REPLY followed by the actual answer.
+func (w *turnWindow) endDraft(s *Session, chat string, turn *steerTracker, keep bool) {
+	content := ""
+	if keep {
+		content = cleanOrcaVisuals(w.answer.Text)
+	}
+	if w.shown != "" || content != "" {
+		s.emitTurn(turn, core.Event{Type: core.EventProgress, PreviewOnly: true, Content: content, SessionID: chat})
+	}
+	w.shown = ""
+}
+
 // Keep only the last assistant entry after the last tool. A different user
 // closes this turn without replacing its answer. A steer starts a new segment.
 func (w *turnWindow) apply(s *Session, chat string, turn *steerTracker, delta string, added []orcaEntry) bool {
@@ -130,7 +162,7 @@ func (w *turnWindow) apply(s *Session, chat string, turn *steerTracker, delta st
 	if delta != "" && w.open && w.answer.Kind != "" {
 		w.answer.Text += delta
 		turn.observeFallbackEntry("assistant")
-		s.emit(core.Event{Type: core.EventText, PreviewOnly: true, Content: delta, SessionID: chat})
+		w.showDraft(s, chat, turn)
 		changed = true
 	}
 	for _, e := range added {
@@ -143,8 +175,8 @@ func (w *turnWindow) apply(s *Session, chat string, turn *steerTracker, delta st
 			}
 			if w.answer.Kind != "" {
 				w.acknowledge()
-				s.emit(core.Event{Type: core.EventProgress, PreviewOnly: true, Content: w.answer.Text, SessionID: chat})
 			}
+			w.endDraft(s, chat, turn, true)
 			w.started, w.open, changed = true, true, true
 			w.turnID, w.user, w.answer = id, e.Text, orcaEntry{}
 			turn.observeFallbackEntry("user")
@@ -163,14 +195,18 @@ func (w *turnWindow) apply(s *Session, chat string, turn *steerTracker, delta st
 		switch {
 		case e.Kind == "message" && e.Role == "assistant":
 			turn.observeFallbackEntry(e.Role)
-			w.answer, changed = e, true
-			if e.Text != "" {
-				s.emit(core.Event{Type: core.EventText, PreviewOnly: true, Content: e.Text, SessionID: chat})
+			if e.Text != w.answer.Text {
+				// A rewrite of the same message replaces its draft.
+				rewrite := transcriptID(e.ID) != "" && transcriptID(e.ID) == transcriptID(w.answer.ID)
+				w.endDraft(s, chat, turn, !rewrite)
 			}
+			w.answer, changed = e, true
+			w.showDraft(s, chat, turn)
 		case e.Kind == "tool":
-			w.answer, changed = orcaEntry{}, true
+			// The reader itself ends the draft at a tool call.
+			w.answer, w.shown, changed = orcaEntry{}, "", true
 			pid := fmt.Sprintf("orca-tool-%d", s.toolSeq.Add(1))
-			s.emit(toolStepEvent(pid, e.Name, e.State))
+			s.emitTurn(turn, toolStepEvent(pid, e.Name, e.State))
 		}
 	}
 	return changed
