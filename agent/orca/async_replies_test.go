@@ -68,9 +68,13 @@ func (f *replyFixture) start(t *testing.T, dir string, enabled bool) (*Agent, *c
 }
 
 func (f *replyFixture) add(id, text string) {
+	f.addFor("private prompt", id, text)
+}
+
+func (f *replyFixture) addFor(prompt, id, text string) {
 	f.snap.State = "done"
 	f.snap.Entries = append(f.snap.Entries,
-		orcaEntry{Kind: "message", Role: "user", Text: "private prompt"},
+		orcaEntry{Kind: "message", Role: "user", Text: prompt},
 		orcaEntry{Kind: "message", Role: "assistant", ID: json.RawMessage(`"` + id + `"`), Text: text})
 }
 
@@ -179,7 +183,7 @@ func TestAsyncRepliesForegroundOverlap(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		f.add("foreground", "foreground reply")
+		f.addFor("prompt", "foreground", "foreground reply")
 		f.snap.State = "running"
 		advance(1200 * time.Millisecond)
 		f.snap.State = "done"
@@ -236,7 +240,7 @@ func TestAsyncRepliesWakeImmediatelyBeforeSend(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		f.add("direct", "direct reply")
+		f.addFor("prompt", "direct", "direct reply")
 		advance(2 * time.Second)
 		if !slices.Equal(f.sent, []string{"worker finished"}) {
 			t.Fatalf("pending wake lost or foreground duplicated: %q", f.sent)
@@ -270,7 +274,7 @@ func TestAsyncRepliesReadStraddlesForeground(t *testing.T) {
 		if err := s.Send("prompt", "m", nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		f.add("direct", "direct reply")
+		f.addFor("prompt", "direct", "direct reply")
 		advance(200 * time.Millisecond)
 		events := collectTurnEvents(t, s.Events(), time.Second)
 		if events[len(events)-1].Content != "direct reply" {
@@ -280,6 +284,97 @@ func TestAsyncRepliesReadStraddlesForeground(t *testing.T) {
 		advance(2 * time.Second)
 		if f.attempts != 0 {
 			t.Fatalf("stale read replayed: %q", f.sent)
+		}
+	})
+}
+
+func TestAsyncRepliesSharedHomeCronAndUserOwnOnlyTheirReplies(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &replyFixture{}
+		f.add("old", "historical\nreply")
+		a, _ := f.start(t, t.TempDir(), true)
+		start := func(prompt string) core.AgentSession {
+			session, err := a.StartSession(context.Background(), "home")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := session.Send(prompt, prompt, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			return session
+		}
+		cron := start("#cron:s208")
+		user := start("s93")
+		f.add("wake", "**wake**\n\n- first\n- second")
+		advance(200 * time.Millisecond)
+		if len(cron.Events()) != 0 || len(user.Events()) != 0 || f.attempts != 0 {
+			t.Fatal("unrelated wake escaped while both foreground prompts were pending")
+		}
+		f.addFor("#cron:s208", "cron", "scheduled\nresult")
+		f.addFor("s93", "user", "approval\n\nreceived")
+		long := strings.Repeat("**bold**\n\n- item\n- `code`\n", 200) + "end"
+		f.add("async", long)
+		advance(3 * time.Second)
+		for s, want := range map[core.AgentSession]string{cron: "scheduled\nresult", user: "approval\n\nreceived"} {
+			ev := collectTurnEvents(t, s.Events(), time.Second)
+			if len(ev) != 2 || ev[0].Type != core.EventText || ev[0].Content != want || !ev[0].PreviewOnly ||
+				ev[1].Type != core.EventResult || ev[1].Content != want {
+				t.Fatalf("cross-turn events: %+v", ev)
+			}
+		}
+		if len(f.sent) < 3 || f.sent[0] != "**wake**\n\n- first\n- second" || strings.Join(f.sent[1:], "") != long {
+			t.Fatalf("lost, duplicated or flattened async messages: %d chunks", len(f.sent))
+		}
+	})
+}
+
+func TestAsyncRepliesRepeatedPromptAndIDLessWindowOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &replyFixture{}
+		const prompt = "scheduled check"
+		const body = "**current**\n\n- x\n- y"
+		user := orcaEntry{Kind: "message", Role: "user", Text: prompt}
+		f.snap = orcaReadResult{State: "working", Entries: []orcaEntry{user}}
+		a, _ := f.start(t, t.TempDir(), true)
+		a.runnerOverride.(*mockRunner).handler = func(args []string, in []byte) ([]byte, error) {
+			if args[0] == "agent" && args[1] == "read" && args[4] == "50" && len(f.snap.Entries) > defaultReadLimit {
+				tail := f.snap
+				tail.Entries = tail.Entries[len(tail.Entries)-defaultReadLimit:]
+				tail.Limited = true
+				return json.Marshal(tail)
+			}
+			return f.run(args, in)
+		}
+		s, err := a.StartSession(context.Background(), "home")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Send(prompt, "m", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		f.snap.Entries = append(f.snap.Entries, orcaEntry{Kind: "message", Role: "assistant", Text: "previous result"})
+		f.snap.State = "done"
+		advance(200 * time.Millisecond)
+		if len(s.Events()) != 0 {
+			t.Fatal("the previous occurrence of the same prompt escaped")
+		}
+		f.snap.Entries = append(f.snap.Entries, user, orcaEntry{Kind: "message", Role: "assistant", Text: "draft"})
+		f.snap.State = "working"
+		advance(100 * time.Millisecond)
+		for range 80 {
+			f.snap.Entries = append(f.snap.Entries, orcaEntry{Kind: "tool", Name: "Read"})
+		}
+		f.snap.Entries = append(f.snap.Entries, orcaEntry{Kind: "message", Role: "assistant", Text: body})
+		f.snap.State = "done"
+		advance(3 * time.Second)
+		events := collectTurnEvents(t, s.Events(), time.Second)
+		if last := events[len(events)-1]; last.Type != core.EventResult || last.Content != body {
+			t.Fatalf("wrong final: %+v", last)
+		}
+		if len(f.sent) != 0 {
+			t.Fatalf("unexpected async replay: %q", f.sent)
 		}
 	})
 }

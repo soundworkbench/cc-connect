@@ -134,7 +134,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	idleAfter := millis("idle_after_ms", 120000)
 	idleItem := min(millis("idle_item_poll_ms", 15000), time.Minute)
 	readLimit := getInt("read_limit", defaultReadLimit)
-	if readLimit <= 0 || readLimit > 100 {
+	if readLimit <= 0 || readLimit > maxReadLimit {
 		readLimit = defaultReadLimit
 	}
 
@@ -358,6 +358,7 @@ var (
 // or running as Turn 2 can never prematurely finish pollTurn and drop Turn 2.
 type steerTracker struct {
 	mu              sync.Mutex
+	prompts         []string
 	inFlight        int
 	fallbackPending int
 	fallbackSawUser bool
@@ -378,13 +379,27 @@ func (t *steerTracker) signal() {
 	}
 }
 
-func (t *steerTracker) beginSteer() {
+func (t *steerTracker) beginSteer(prompt string) {
 	t.mu.Lock()
 	t.inFlight++
+	t.prompts = append(t.prompts, prompt)
 	t.mu.Unlock()
 }
 
-func (t *steerTracker) cancelSteer() {
+func (t *steerTracker) takePrompt(prompt string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i, p := range t.prompts {
+		if p == prompt {
+			t.prompts = append(t.prompts[:i], t.prompts[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (t *steerTracker) cancelSteer(prompt string) {
+	t.takePrompt(prompt)
 	t.mu.Lock()
 	if t.inFlight > 0 {
 		t.inFlight--
@@ -631,9 +646,8 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	// Reserve before reading the baseline or invoking the CLI. Even a
 	// complete turn between two watcher reads must invalidate the older read.
 	var replies *replySync
-	if s.isHomeChat && s.agent.replies != nil && targetChatID == s.CurrentSessionID() {
-		replies = s.agent.replies
-		replies.begin()
+	if r := s.agent.replies; r != nil && r.begin(targetChatID, s.isHomeChat && targetChatID == s.CurrentSessionID()) {
+		replies = r
 		defer func() {
 			if replies != nil {
 				replies.end()
@@ -642,7 +656,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	}
 
 	// Capture baseline BEFORE sending so previous turns are never replayed.
-	var baseline []orcaEntry
+	window := &turnWindow{prompt: req.Body, isolated: !s.isHomeChat && replies == nil}
 	if targetChatID == "" {
 		if !s.isHomeChat {
 			return errors.New("orca: non-home session has no bound chat ID")
@@ -654,7 +668,8 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 	}
 	if targetChatID != "" {
 		if snap, err := s.client.readSession(s.ctx, targetChatID, s.agent.readLimit); err == nil && snap != nil {
-			baseline = snap.Entries
+			window.prev = snap.Entries
+			window.baselined = true
 			if replies != nil {
 				s.agent.syncBeforeSend(targetChatID, snap)
 			}
@@ -723,7 +738,7 @@ func (s *Session) Send(prompt, messageID string, images []core.ImageAttachment, 
 			}
 			s.turnMu.Unlock()
 		}()
-		s.pollTurn(turnCtx, turnID, targetChatID, baseline, turn)
+		s.pollTurn(turnCtx, turnID, targetChatID, window, turn, reservation)
 	}()
 
 	return nil
@@ -772,12 +787,12 @@ func (s *Session) Steer(prompt, messageID string, images []core.ImageAttachment,
 	}
 	turn := s.activeTurn
 	turnCtx := s.turnCtx
-	turn.beginSteer()
+	turn.beginSteer(req.Body)
 	s.turnMu.Unlock()
 
 	res, err := s.client.steerAgentMessage(turnCtx, targetChatID, req.Body)
 	if err != nil {
-		turn.cancelSteer()
+		turn.cancelSteer(req.Body)
 		slog.Warn("orca: mid-turn steer via agent send --now failed; falling back to queue",
 			"bot", s.agent.botID, "chat", targetChatID, "error", err)
 		return false, nil
@@ -872,7 +887,7 @@ func (s *Session) resolveHomeChatAfterSend() string {
 //   - EventToolUse with Chinese StepList metadata for each new tool entry
 //   - EventResult{Done: true} once state settles at "done"
 //   - EventError on timeout or sustained CLI failure
-func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string, baseline []orcaEntry, turn *steerTracker) {
+func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string, window *turnWindow, turn *steerTracker, replies *replySync) {
 	if chatID == "" {
 		chatID = s.resolveHomeChatAfterSend()
 		if chatID == "" {
@@ -887,15 +902,10 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 		s.chatID.Store(chatID)
 	}
 
-	prev := baseline
 	var (
-		sawWorking        bool
-		sawNewActivity    bool
-		sawAssistantMsg   bool
-		segmentText       string
-		lastAssistantText string
-		doneStablePolls   int
-		consecutiveErrs   int
+		sawWorking      bool
+		doneStablePolls int
+		consecutiveErrs int
 	)
 
 	ticker := time.NewTicker(s.agent.pollInterval)
@@ -917,7 +927,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 			// Cancelled via CancelTurn (/stop): end cleanly without error.
 			s.emit(core.Event{
 				Type:      core.EventResult,
-				Content:   finalReplyText(segmentText, lastAssistantText),
+				Content:   window.answer.Text,
 				SessionID: chatID,
 				Done:      true,
 			})
@@ -927,7 +937,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 		}
 
 		_, settledBeforeRead := turn.snapshot()
-		snap, err := s.client.readSession(turnCtx, chatID, s.agent.readLimit)
+		snap, delta, added, err := window.read(turnCtx, s, chatID)
 		if err != nil {
 			if turnCtx.Err() != nil {
 				continue
@@ -945,62 +955,18 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 		}
 		consecutiveErrs = 0
 
-		deltaText, updatedFull, added := diffEntries(prev, snap.Entries)
-		hadNew := deltaText != "" || len(added) > 0
+		hadNew := window.apply(s, chatID, turn, delta, added)
 		if hadNew {
-			prev = snap.Entries
 			doneStablePolls = 0
-			sawNewActivity = true
 		}
-
-		if deltaText != "" {
-			sawAssistantMsg = true
-			turn.observeFallbackEntry("assistant")
-			segmentText = updatedFull
-			lastAssistantText = updatedFull
-			s.emit(core.Event{
-				Type:      core.EventText,
-				Content:   deltaText,
-				SessionID: chatID,
-			})
-		}
-
-		for _, entry := range added {
-			switch entry.Kind {
-			case "message":
-				turn.observeFallbackEntry(entry.Role)
-				if entry.Role == "user" && segmentText != "" {
-					s.emit(core.Event{Type: core.EventProgress, Content: formatProgressText(segmentText), SessionID: chatID})
-					segmentText = ""
-				}
-				if entry.Role == "assistant" && entry.Text != "" {
-					sawAssistantMsg = true
-					if segmentText == "" {
-						segmentText = entry.Text
-					} else {
-						segmentText += "\n\n" + entry.Text
-					}
-					lastAssistantText = segmentText
-					s.emit(core.Event{
-						Type:      core.EventText,
-						Content:   entry.Text,
-						SessionID: chatID,
-					})
-				}
-			case "tool":
-				segmentText = ""
-				pid := fmt.Sprintf("orca-tool-%d", s.toolSeq.Add(1))
-				s.emit(toolStepEvent(pid, entry.Name, entry.State))
-			}
-		}
-
+		sawAssistantMsg := window.answer.Kind != ""
 		if pending, settled := turn.snapshot(); pending || settled != settledBeforeRead {
 			doneStablePolls = 0
 			continue
 		}
 		state := strings.ToLower(strings.TrimSpace(snap.State))
 		if isWorkingState(state) {
-			sawWorking = true
+			sawWorking = sawWorking || window.open
 			doneStablePolls = 0
 			continue
 		}
@@ -1029,12 +995,13 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 				}
 				s.turnActive = false
 				s.turnMu.Unlock()
-				if r := s.agent.replies; r != nil && s.isHomeChat && chatID == s.CurrentSessionID() {
-					r.foreground(chatID, snap)
+				if replies != nil {
+					window.acknowledge()
+					replies.foreground(chatID, snap, window.acknowledged)
 				}
 				s.emit(core.Event{
 					Type:      core.EventResult,
-					Content:   finalReplyText(segmentText, lastAssistantText),
+					Content:   window.answer.Text,
 					SessionID: chatID,
 					Done:      true,
 				})
@@ -1042,7 +1009,7 @@ func (s *Session) pollTurn(turnCtx context.Context, turnID uint64, chatID string
 				s.poller.notify()
 				return
 			}
-		} else if sawNewActivity && state == "" {
+		} else if window.started && state == "" {
 			// Unknown state with activity: keep waiting until done or timeout.
 			doneStablePolls = 0
 		}
@@ -1144,13 +1111,6 @@ func isDoneState(state string) bool {
 		return true
 	}
 	return false
-}
-
-func finalReplyText(segmentText, lastAssistantText string) string {
-	if strings.TrimSpace(segmentText) != "" {
-		return segmentText
-	}
-	return lastAssistantText
 }
 
 func buildSubject(prompt, messageID string) string {

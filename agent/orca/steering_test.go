@@ -499,7 +499,7 @@ func TestSteerEdgeCasesAndWaitExitCodes(t *testing.T) {
 
 	t.Run("cli_error_returns_false_nil_and_does_not_wedge_turn", func(t *testing.T) {
 		var mu sync.Mutex
-		var releaseDone bool
+		var sent, releaseDone bool
 		turnWorking := make(chan struct{}, 1)
 		runner := &mockRunner{
 			handler: func(args []string, _ []byte) ([]byte, error) {
@@ -512,11 +512,19 @@ func TestSteerEdgeCasesAndWaitExitCodes(t *testing.T) {
 					if hasFlag(args, "--now") {
 						return nil, errors.New("orca agent send: transient failure")
 					}
+					mu.Lock()
+					sent = true
+					mu.Unlock()
 					return mustEnvelope(t, map[string]any{"status": "accepted"}), nil
 				case "agent read":
 					mu.Lock()
-					done := releaseDone
+					started, done := sent, releaseDone
 					mu.Unlock()
+					// Send reads the baseline before submitting the prompt.
+					// Signal turnWorking only once the poller sees that prompt.
+					if !started {
+						return mustEnvelope(t, map[string]any{"state": "done", "entries": []any{}}), nil
+					}
 					if !done {
 						select {
 						case turnWorking <- struct{}{}:

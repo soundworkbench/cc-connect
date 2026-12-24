@@ -428,7 +428,7 @@ func IsRTL(s string) bool {
 			(r >= 0x0750 && r <= 0x077F) || // Arabic Supplement
 			(r >= 0x08A0 && r <= 0x08FF) || // Arabic Extended-A
 			(r >= 0xFB50 && r <= 0xFDFF) || // Arabic Presentation Forms-A
-			(r >= 0xFE70 && r <= 0xFEFF) {  // Arabic Presentation Forms-B
+			(r >= 0xFE70 && r <= 0xFEFF) { // Arabic Presentation Forms-B
 			return true
 		}
 	}
@@ -798,6 +798,9 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 	if utf8.RuneCountInString(text) <= maxLen {
 		return []string{text}
 	}
+	if maxLen == 1 {
+		return splitMessage(text, maxLen)
+	}
 
 	// closingFence is appended when flushing a chunk that is inside a code block.
 	const closingFence = "\n```"
@@ -859,8 +862,22 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 			current = append(current, line)
 			currentLen += len(lineRunes) + 1
 		} else {
-			// Line doesn't fit; flush and try again with a fresh chunk.
+			// Join only inserts separators within a chunk. Keep the original
+			// line break across prose chunks too. Fences already delimit
+			// blocks and must start on their own line within the budget.
+			carryBreak := false
+			if openFence == "" && !isFenceLine && len(current) > 0 {
+				if currentLen <= maxLen {
+					current = append(current, "")
+				} else {
+					carryBreak = true
+				}
+			}
 			flush()
+			if carryBreak {
+				current = append(current, "")
+				currentLen = 1
+			}
 			limit = effectiveLimit(isFenceLine)
 
 			if currentLen+len(lineRunes)+1 <= limit {
@@ -910,6 +927,9 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 
 	if len(current) > 0 {
 		chunk := strings.Join(current, "\n")
+		if chunk == "" && len(chunks) > 0 {
+			return chunks // trailing separator already flushed
+		}
 		if openFence != "" {
 			chunk += "\n```"
 		}

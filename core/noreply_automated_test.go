@@ -336,3 +336,33 @@ func TestAutomatedTurnNonCompactPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewOnlyTextNeverOverridesFinalReply(t *testing.T) {
+	for _, automated := range []bool{false, true} {
+		for _, final := range []string{"**done**\n\n- item\n- item", "NO_REPLY"} {
+			p := &plainPlatform{stubPlatformEngine{n: "plain"}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{Mode: "quiet", ToolMessages: false})
+			as := newControllableSession("turn")
+			as.events = make(chan Event, 128)
+			for i := 0; i < 60; i++ {
+				as.events <- Event{Type: EventText, PreviewOnly: true, Content: "before tool"}
+				as.events <- Event{Type: EventToolUse, ToolName: "Read"}
+			}
+			as.events <- Event{Type: EventProgress, PreviewOnly: true, Content: "before steer"}
+			as.events <- Event{Type: EventText, PreviewOnly: true, Content: final}
+			as.events <- Event{Type: EventResult, Done: true, Content: final}
+			state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
+			session := e.sessions.GetOrCreateActive("turn")
+			e.processTurnEvents(automated, state, session, e.sessions, "turn", "m", time.Now(), nil, nil, "ctx", 0)
+			_ = e.Stop()
+			if history := session.GetHistory(0); len(history) != 1 || history[0].Content != final {
+				t.Fatalf("automated=%v: history %+v", automated, history)
+			}
+			got := p.getSent()
+			if (final == "NO_REPLY" && len(got) != 0) || (final != "NO_REPLY" && !reflect.DeepEqual(got, []string{final})) {
+				t.Fatalf("automated=%v: sent %q", automated, got)
+			}
+		}
+	}
+}
