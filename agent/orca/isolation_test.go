@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,11 @@ type fakeOrca struct {
 	mu        sync.Mutex
 	chats     []map[string]any
 	lookupErr error
+	allErr    error    // fails "bot chats --all"
+	openErr   error    // fails "bot chats open"
+	openNoop  bool     // "bot chats open" succeeds without any effect
+	opened    []string // chats that were to be reopened
+	allLists  int
 	entries   map[string][]map[string]any
 	sent      map[string][]string // chat ID -> messages
 	handoffs  []string            // orchestration messages, which reach the Home bot
@@ -52,7 +58,7 @@ func (f *fakeOrca) run(t *testing.T) func([]string, []byte) ([]byte, error) {
 			if f.lookupErr != nil {
 				return nil, f.lookupErr
 			}
-			return mustEnvelope(t, map[string]any{"chats": f.chats}), nil
+			return f.chatCommand(t, args)
 		case strings.HasPrefix(cmd, "bot work"):
 			f.workLists++
 			return mustEnvelope(t, map[string]any{"items": []any{}}), nil
@@ -88,6 +94,47 @@ func (f *fakeOrca) run(t *testing.T) func([]string, []byte) ([]byte, error) {
 		}
 		return mustEnvelope(t, map[string]any{}), nil
 	}
+}
+
+// chatCommand imitates "bot chats", which hides closed chats without --all.
+func (f *fakeOrca) chatCommand(t *testing.T, args []string) ([]byte, error) {
+	line := strings.Join(args, " ")
+	switch {
+	case line == "bot chats --bot bot-test-0001 --json":
+		open := []map[string]any{}
+		for _, ch := range f.chats {
+			if ch["closed"] != true {
+				open = append(open, ch)
+			}
+		}
+		return mustEnvelope(t, map[string]any{"chats": open}), nil
+	case line == "bot chats --bot bot-test-0001 --all --json":
+		f.allLists++
+		if f.allErr != nil {
+			return nil, f.allErr
+		}
+		return mustEnvelope(t, map[string]any{"chats": f.chats}), nil
+	case len(args) == 7 && line == "bot chats open "+args[3]+" --bot bot-test-0001 --json":
+		f.opened = append(f.opened, args[3])
+		if f.openErr != nil {
+			return nil, f.openErr
+		}
+		for _, ch := range f.chats {
+			if ch["id"] == args[3] && !f.openNoop {
+				ch["closed"] = false
+			}
+		}
+		return mustEnvelope(t, map[string]any{}), nil
+	}
+	t.Errorf("unexpected command %q", line)
+	return nil, &orcaCLIError{Code: "usage", Message: line}
+}
+
+// openedChats returns the chats that the bridge tried to reopen.
+func (f *fakeOrca) openedChats() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.opened...)
 }
 
 func (f *fakeOrca) set(change func()) {
@@ -285,9 +332,16 @@ func TestSharedUserSessionsAreIgnored(t *testing.T) {
 func TestMemberSessionFailsClosed(t *testing.T) {
 	breaks := map[string]func(f *fakeOrca){
 		"lookup failure": func(f *fakeOrca) { f.lookupErr = &orcaCLIError{Message: "temporary failure"} },
-		"closed":         func(f *fakeOrca) { f.chats[1]["closed"] = true },
 		"missing":        func(f *fakeOrca) { f.chats = f.chats[:1] },
 		"is home":        func(f *fakeOrca) { f.chats[1]["home"] = true },
+		"closed home":    func(f *fakeOrca) { f.chats[1]["closed"], f.chats[1]["home"] = true, true },
+		"still closed":   func(f *fakeOrca) { f.chats[1]["closed"], f.openNoop = true, true },
+		"reopening refused": func(f *fakeOrca) {
+			f.chats[1]["closed"], f.openErr = true, &orcaCLIError{Code: "refused", Message: "no"}
+		},
+		"closed lookup failure": func(f *fakeOrca) {
+			f.chats[1]["closed"], f.allErr = true, &orcaCLIError{Message: "temporary failure"}
+		},
 	}
 	member := core.SessionOrigin{Platform: "feishu", UserID: isoA, ChatID: dmChat(isoA), ChatType: core.ChatTypePrivate}
 	for name, breakIt := range breaks {
@@ -341,6 +395,75 @@ func TestMemberSessionFailsClosed(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestClosedMemberSessionIsReopened(t *testing.T) {
+	t.Run("before start", func(t *testing.T) {
+		r := newIsoRig(t)
+		r.orca.set(func() { r.orca.chats[1]["closed"] = true })
+		r.dm(isoA, "hello")
+		r.waitText(dmKey(isoA), "reply from chat-a #1")
+		if got := r.orca.openedChats(); !slices.Equal(got, []string{"chat-a"}) || r.orca.total() != 1 {
+			t.Fatalf("opened %q, %d messages sent", got, r.orca.total())
+		}
+	})
+	t.Run("after start", func(t *testing.T) {
+		r := newIsoRig(t)
+		r.dm(isoA, "first")
+		r.waitText(dmKey(isoA), "reply from chat-a #1")
+		r.orca.set(func() {
+			if r.orca.allLists != 0 || len(r.orca.opened) != 0 {
+				t.Errorf("open chat caused %d extra lookups, opened %q", r.orca.allLists, r.orca.opened)
+			}
+			r.orca.chats[1]["closed"] = true
+		})
+		r.dm(isoA, "second")
+		r.waitText(dmKey(isoA), "reply from chat-a #2")
+		if got := r.orca.openedChats(); !slices.Equal(got, []string{"chat-a"}) || r.orca.total() != 2 {
+			t.Fatalf("opened %q, %d messages sent", got, r.orca.total())
+		}
+	})
+}
+
+func TestVerifyPrivateSession(t *testing.T) {
+	closed := func(f *fakeOrca) { f.chats[1]["closed"] = true }
+	refused := &orcaCLIError{Code: "refused", Message: "no"}
+	for name, tc := range map[string]struct {
+		id      string // default chat-a
+		change  func(f *fakeOrca)
+		opened  []string
+		ok      bool
+		offline bool
+	}{
+		"open":                      {change: func(*fakeOrca) {}, ok: true},
+		"closed":                    {change: closed, opened: []string{"chat-a"}, ok: true},
+		"closed, prefixed ID":       {id: "orca_session_id:chat-a", change: closed, opened: []string{"chat-a"}, ok: true},
+		"home":                      {change: func(f *fakeOrca) { f.chats[1]["home"] = true }},
+		"closed home":               {change: func(f *fakeOrca) { closed(f); f.chats[1]["home"] = true }},
+		"not of this bot":           {id: "chat-of-another-bot", change: closed},
+		"still closed":              {change: func(f *fakeOrca) { closed(f); f.openNoop = true }, opened: []string{"chat-a"}},
+		"open refused":              {change: func(f *fakeOrca) { closed(f); f.openErr = refused }, opened: []string{"chat-a"}},
+		"open unreachable":          {change: func(f *fakeOrca) { closed(f); f.openErr = errRefused }, opened: []string{"chat-a"}, offline: true},
+		"closed lookup refused":     {change: func(f *fakeOrca) { closed(f); f.allErr = refused }},
+		"closed lookup unreachable": {change: func(f *fakeOrca) { closed(f); f.allErr = errRefused }, offline: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakeOrca()
+			tc.change(f)
+			a := newTestAgent(t, &mockRunner{handler: f.run(t)}, nil)
+			id := tc.id
+			if id == "" {
+				id = "chat-a"
+			}
+			err := a.verifyPrivateSession(context.Background(), a.client(), id)
+			if (err == nil) != tc.ok || errors.Is(err, core.ErrSessionNotProvisioned) == tc.ok || errors.Is(err, errOrcaOffline) != tc.offline {
+				t.Fatalf("error = %v, want ok=%v offline=%v", err, tc.ok, tc.offline)
+			}
+			if got := f.openedChats(); !slices.Equal(got, tc.opened) {
+				t.Fatalf("opened %q, want %q", got, tc.opened)
+			}
+		})
+	}
 }
 
 // openDecision starts an admin session in chat and returns the action of the

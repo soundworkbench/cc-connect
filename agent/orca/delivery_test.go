@@ -394,6 +394,40 @@ func TestReplayFailsClosedWhenTheBoundChatChanged(t *testing.T) {
 	}
 }
 
+func TestReplayReopensAClosedMemberSession(t *testing.T) {
+	r, f := isoOutage(t)
+	r.dm(isoA, "alpha")
+	r.waitText(dmKey(isoA), offlineNotice)
+	// Orca answers again, but reopening the chat still fails for a while.
+	f.set(func() { f.chats[1]["closed"], f.openErr = true, errRefused })
+	f.setDown(false)
+	r.eventually("attempts to reopen", func() bool { return len(f.openedChats()) >= 2 })
+	if text := r.p.texts(dmKey(isoA)); f.total() != 0 || strings.Contains(text, isoNotice) {
+		t.Fatalf("%d messages sent, shown %q", f.total(), text)
+	}
+	f.set(func() { f.openErr = nil })
+	r.waitText(dmKey(isoA), "> alpha\n\nreply from chat-a #1")
+	if got := f.sentTo("chat-a"); len(got) != 1 || f.total() != 1 {
+		t.Fatalf("chat-a=%q total=%d", got, f.total())
+	}
+	if slices.ContainsFunc(f.openedChats(), func(id string) bool { return id != "chat-a" }) {
+		t.Fatalf("opened %q", f.openedChats())
+	}
+}
+
+func TestMessageIsKeptWhenReopeningIsInterrupted(t *testing.T) {
+	r, f := isoOutage(t)
+	f.set(func() { f.chats[1]["closed"], f.openErr = true, errRefused })
+	f.setDown(false)
+	r.dm(isoA, "alpha")
+	r.waitText(dmKey(isoA), offlineNotice)
+	f.set(func() { f.openErr = nil })
+	r.waitText(dmKey(isoA), "> alpha\n\nreply from chat-a #1")
+	if text := r.p.texts(dmKey(isoA)); f.total() != 1 || strings.Contains(text, isoNotice) {
+		t.Fatalf("%d messages sent, shown %q", f.total(), text)
+	}
+}
+
 func TestReplayCleansVisualsAndKeepsTurnsApart(t *testing.T) {
 	r, f := isoOutage(t)
 	f.answer = func(prompt string) string {
