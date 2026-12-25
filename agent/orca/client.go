@@ -301,7 +301,25 @@ type orcaChatsResult struct {
 }
 
 func (c *orcaClient) listChats(ctx context.Context, botID string) ([]orcaChat, error) {
-	raw, err := c.runner.Run(ctx, []string{"bot", "chats", "--bot", botID, "--json"}, nil)
+	return c.runListChats(ctx, []string{"bot", "chats", "--bot", botID, "--json"})
+}
+
+// listAllChats also returns the closed chats of the bot.
+func (c *orcaClient) listAllChats(ctx context.Context, botID string) ([]orcaChat, error) {
+	return c.runListChats(ctx, []string{"bot", "chats", "--bot", botID, "--all", "--json"})
+}
+
+// openChat reopens a closed chat, which keeps its ID and history.
+func (c *orcaClient) openChat(ctx context.Context, botID, chatID string) error {
+	raw, err := c.runner.Run(ctx, []string{"bot", "chats", "open", chatID, "--bot", botID, "--json"}, nil)
+	if err != nil {
+		return err
+	}
+	return decodeOrcaResult(raw, nil)
+}
+
+func (c *orcaClient) runListChats(ctx context.Context, args []string) ([]orcaChat, error) {
+	raw, err := c.runner.Run(ctx, args, nil)
 	if err != nil {
 		return nil, err
 	}

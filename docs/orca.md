@@ -61,7 +61,7 @@ Only people in the project's `admin_from` use the bot's Home Chat. Set `admin_fr
 - `user_session_map`: sender open ID to Orca chat UUID, for private chats. Each person needs their own chat. Entries that share a UUID with another user or a group are ignored and logged.
 - `user_name_map` (optional): open ID to the display name sent as `sender_name`.
 
-A member without a binding gets `尚未开通`, including in a group missing from `chat_session_map`. The same happens in a private chat when the bound chat is closed, missing or the Home Chat itself, or when the chat list cannot be read. The bridge checks this when it starts the session and again before each message. It never falls back to the Home Chat or creates a chat. Members' sessions get no Home decision cards and no worker progress.
+A member without a binding gets `尚未开通`, including in a group missing from `chat_session_map`. The same happens in a private chat when the bound chat is missing or the Home Chat itself, or when the chat list cannot be read. If Orca has closed the bound chat after a period of inactivity, the bridge reopens that same chat and refuses the member only if that fails. The bridge checks this when it starts the session and again before each message. It never falls back to the Home Chat or creates a chat. Members' sessions get no Home decision cards and no worker progress.
 
 Members may run only `/help`, `/whoami` and `/stop`. Cards answer to admins only, except that members may answer cards in their own bound private chat. Answers forwarded to Orca name the person who clicked. Platforms that cannot identify the clicker (currently all except Feishu/Lark) accept no card actions for Orca projects.
 
